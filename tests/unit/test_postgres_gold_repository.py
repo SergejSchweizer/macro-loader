@@ -85,10 +85,14 @@ class FakeCursor:
         self._rowcount = self.connection.rowcounts.get(query, 1)
         if self.connection.fail_on and self.connection.fail_on in query:
             raise RuntimeError("database failure repo-secret")
-        if query.startswith("SELECT to_regclass"):
-            self.one = (None, None)
+        if query == module._CURRENT_CUTOVER_SQL:
+            self.one = self.connection.cutover
+        elif query.startswith("SELECT to_regclass"):
+            self.one = (self.connection.ledger,)
         elif query.startswith("SELECT version"):
-            self.many = []
+            self.many = [(version,) for version in self.connection.versions]
+        elif query.startswith("SELECT (SELECT count(*) FROM pg_class"):
+            self.one = (self.connection.object_count,)
         elif "FROM information_schema.tables" in query:
             self.many = sorted(
                 (specification.schema, specification.name)
@@ -128,111 +132,6 @@ class FakeCursor:
             ]
         elif "SELECT relname FROM pg_class AS relations" in query:
             self.many = []
-        elif "FROM pg_class AS classes" in query:
-            if "SELECT pg_get_viewdef(classes.oid, true)" in query:
-                self.one = (module._FEATURE_VALUES_DDL,)
-            elif isinstance(params, tuple) and params[1] == module.POSTGRES_FEATURE_VALUES_TABLE:
-                self.one = (
-                    "m",
-                    module._POSTGRES_OWNER_ROLE,
-                    "macro feature view "
-                    f"version={module.FEATURE_VALUE_SCHEMA_VERSION}; "
-                    f"fingerprint={module.FEATURE_VALUE_CATALOG_FINGERPRINT}",
-                )
-            elif isinstance(params, tuple) and params[1] == "macro_features_extended":
-                self.one = (
-                    "m",
-                    module._POSTGRES_OWNER_ROLE,
-                    f"macro feature view version={module.EXTENDED_MACRO_FEATURE_VIEW_VERSION}; "
-                    f"fingerprint={module.EXTENDED_MACRO_FEATURE_VIEW_FINGERPRINT}",
-                    module._EXTENDED_FEATURES_VIEW_DEFINITION,
-                )
-            else:
-                self.one = (
-                    "m",
-                    module._POSTGRES_OWNER_ROLE,
-                    f"macro feature view version={module.MACRO_FEATURE_VIEW_VERSION}; "
-                    f"fingerprint={module.MACRO_FEATURE_VIEW_FINGERPRINT}",
-                    module._FEATURES_VIEW_DEFINITION,
-                )
-        elif (
-            "FROM pg_attribute AS attributes" in query
-            and isinstance(params, tuple)
-            and str(params[0]).endswith(".macro_features")
-        ):
-            columns = [
-                (1, "timestamp_m1", "timestamp(6) with time zone"),
-                (2, "available_at_utc", "timestamp(6) with time zone"),
-                (3, "feature_name", "text"),
-                (4, "value", "double precision"),
-            ]
-            self.many = list(self.connection.feature_view_columns or columns)
-        elif "FROM pg_indexes" in query:
-            unique = "timestamp_feature" in query
-            index_name = (
-                "macro_features_timestamp_feature_uidx"
-                if unique
-                else "macro_features_feature_timestamp_idx"
-            )
-            index_columns = (
-                "(timestamp_m1, feature_name)" if unique else "(feature_name, timestamp_m1)"
-            )
-            unique_sql = "UNIQUE " if unique else ""
-            self.one = (
-                f"CREATE {unique_sql}INDEX {index_name} "
-                f"ON macro_loader.macro_features USING btree {index_columns}",
-            )
-        elif "FROM pg_attribute AS attributes" in query:
-            extended_view = isinstance(params, tuple) and str(params[0]).endswith(
-                ".macro_features_extended"
-            )
-            feature_values_table = isinstance(params, tuple) and str(params[0]).endswith(
-                ".macro_feature_values"
-            )
-            if feature_values_table:
-                specification = next(
-                    item
-                    for item in module._SCHEMA_SPECIFICATION
-                    if item.name == module.POSTGRES_FEATURE_VALUES_TABLE
-                )
-                self.many = [
-                    (
-                        ordinal,
-                        column.name,
-                        (
-                            "timestamp(6) with time zone"
-                            if column.data_type == "timestamp with time zone"
-                            else column.data_type
-                        ),
-                        False,
-                    )
-                    for ordinal, column in enumerate(specification.columns, start=1)
-                ]
-                return self
-            expected_names = (
-                module._EXTENDED_FEATURES_VIEW_COLUMNS_EXPECTED
-                if extended_view
-                else module._FEATURES_VIEW_COLUMNS_EXPECTED
-            )
-            expected_types = (
-                module._EXTENDED_FEATURES_VIEW_COLUMN_TYPES_EXPECTED
-                if extended_view
-                else module._FEATURES_VIEW_COLUMN_TYPES_EXPECTED
-            )
-            expected_columns = [
-                (
-                    ordinal,
-                    name,
-                    expected_types[name],
-                    False,
-                )
-                for ordinal, name in enumerate(expected_names, start=1)
-            ]
-            self.many = (
-                list(self.connection.extended_view_columns)
-                if extended_view and self.connection.extended_view_columns is not None
-                else expected_columns
-            )
         elif "has_table_privilege" in query:
             if "'SELECT'" in query:
                 self.one = (params[0] != "public",) if isinstance(params, tuple) else (True,)
@@ -268,7 +167,10 @@ class FakeConnection:
         rowcounts: dict[str, int] | None = None,
         summary_row: tuple[object, ...] = (0, None, None),
         fail_on: str | None = None,
-        feature_view_columns: tuple[tuple[object, ...], ...] | None = None,
+        ledger: str | None = None,
+        versions: tuple[int, ...] = (),
+        object_count: int = 0,
+        cutover: tuple[object, ...] | None = (True, False, False),
     ) -> None:
         self.state_row = state_row
         self.digest_rows = digest_rows
@@ -276,7 +178,10 @@ class FakeConnection:
         self.rowcounts = {} if rowcounts is None else rowcounts
         self.summary_row = summary_row
         self.fail_on = fail_on
-        self.feature_view_columns = feature_view_columns
+        self.ledger = ledger
+        self.versions = versions
+        self.object_count = object_count
+        self.cutover = cutover
         self.events: list[tuple[str, object, object]] = []
 
     def cursor(self) -> FakeCursor:
@@ -308,40 +213,6 @@ def _execute_queries(connection: FakeConnection) -> list[str]:
     return [str(query) for kind, query, _ in connection.events if kind == "execute"]
 
 
-def test_schema_contract_verifies_long_materialized_view() -> None:
-    module.PostgresGoldSyncRepository._assert_feature_values_table_contract(
-        FakeConnection().cursor()
-    )
-
-
-@pytest.mark.parametrize(
-    ("problem", "error_message"),
-    (
-        ("missing", "columns differ"),
-        ("reordered", "columns differ"),
-        ("wrong_type", "columns differ"),
-    ),
-)
-def test_schema_contract_rejects_long_view_column_drift(problem: str, error_message: str) -> None:
-    expected = [
-        (1, "timestamp_m1", "timestamp(6) with time zone"),
-        (2, "available_at_utc", "timestamp(6) with time zone"),
-        (3, "feature_name", "text"),
-        (4, "value", "double precision"),
-    ]
-    if problem == "missing":
-        columns = tuple(expected[:-1])
-    elif problem == "reordered":
-        expected[2], expected[3] = expected[3], expected[2]
-        columns = tuple(expected)
-    else:
-        expected[3] = (expected[3][0], expected[3][1], "text")
-        columns = tuple(expected)
-    cursor = FakeConnection(feature_view_columns=columns).cursor()
-    with pytest.raises(ValueError, match=error_message):
-        module.PostgresGoldSyncRepository._assert_feature_values_table_contract(cursor)
-
-
 def test_schema_reconstructor_recreates_only_loader_schemas_and_revalidates_contract(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -362,7 +233,12 @@ def test_schema_reconstructor_recreates_only_loader_schemas_and_revalidates_cont
     assert 'DROP SCHEMA IF EXISTS "macro_loader" CASCADE' in queries
     assert 'DROP SCHEMA IF EXISTS "macro_loader_sync" CASCADE' in queries
     assert all("DROP SCHEMA" not in query or "macro_loader" in query for query in queries)
-    assert 'SET ROLE "macro_writer"' in queries
+    assert 'ALTER SCHEMA "macro_loader" OWNER TO "macro_writer"' in queries
+    assert 'ALTER SCHEMA "macro_loader_sync" OWNER TO "macro_writer"' in queries
+    assert all(
+        f'ALTER TABLE "macro_loader"."{table}" OWNER TO "macro_writer"' in queries
+        for table in module.POSTGRES_RAW_TABLES
+    )
     assert 'GRANT USAGE ON SCHEMA "macro_loader" TO "macro_reader"' in queries
     assert verified
     assert ("commit", None, None) in connection.events
@@ -497,55 +373,133 @@ def test_default_connection_passes_connect_timeout_and_application_name(
     assert captured["application_name"] == "macro-loader"
 
 
-def test_admin_schema_migrations_are_gold_only_timestamptz_and_idempotent() -> None:
+def test_fresh_migration_bootstraps_raw_schema_and_records_current_version() -> None:
     connection = FakeConnection()
-    factory = Factory(connection)
-    migrator = PostgresGoldSchemaMigrator(_admin_config(), connection_factory=factory)
-    migrator.migrate()
+    PostgresGoldSchemaMigrator(_admin_config(), connection_factory=Factory(connection)).migrate()
+
     queries = _execute_queries(connection)
-    assert queries[:6] == [
-        "SET application_name = 'macro-loader'",
-        "SET TIME ZONE 'UTC'",
-        "SET lock_timeout = '5000ms'",
-        "SET statement_timeout = '900000ms'",
-        "SET idle_in_transaction_session_timeout = '30000ms'",
-        "SET jit = off",
+    creates = [
+        query for query in queries if query.startswith('CREATE TABLE "macro_loader"."macro_raw_')
     ]
-    ddl = "\n".join(queries[5:])
-    assert '"timestamp_m1" TIMESTAMPTZ(6) NOT NULL PRIMARY KEY' in ddl
-    for column in POSTGRES_RAW_COLUMNS[1:]:
-        assert f'"{column}" DOUBLE PRECISION NULL' in ddl
-    assert '"macro_loader"."macro_raw"' in ddl
-    assert '"macro_loader_sync"."gold_sync_state"' in ddl
-    assert '"macro_loader_sync"."gold_row_hashes"' in ddl
-    assert '"macro_loader_sync"."schema_migrations"' in ddl
-    assert queries.count(module._CONSUMER_DDL) == 3
-    assert queries.count(module._SYNC_STATE_DDL) == 1
-    assert queries.count(module._ROW_HASH_DDL) == 1
-    assert queries.count(module._FEATURES_VIEW_DDL) == 0
-    assert queries.count(module._FEATURE_VALUES_DDL) == 1
-    assert any("RENAME TO macro_features" in query for query in queries)
+    assert len(creates) == len(module.POSTGRES_RAW_TABLES) == 25
+    for table in module.POSTGRES_RAW_TABLES:
+        ddl = next(query for query in creates if f'"{table}"' in query)
+        assert "TIMESTAMPTZ(6) NOT NULL PRIMARY KEY" in ddl
+        assert "GENERATED ALWAYS AS" in ddl
+    assert any('"macro_loader_sync"."gold_sync_state"' in query for query in queries)
+    assert any('"macro_loader_sync"."gold_row_hashes"' in query for query in queries)
     assert not any(
-        query.startswith("CREATE MATERIALIZED VIEW") and "macro_features_extended" in query
+        "CREATE MATERIALIZED VIEW" in query or "refresh" in query.lower() for query in queries
+    )
+    assert any(
+        kind == "execute"
+        and "INSERT INTO" in str(query)
+        and '"schema_migrations"' in str(query)
+        and params == (39,)
+        for kind, query, params in connection.events
+    )
+    assert ("commit", None, None) in connection.events
+    assert ("rollback", None, None) not in connection.events
+
+
+def test_version_38_upgrade_removes_only_transformations_and_records_version_39() -> None:
+    connection = FakeConnection(
+        ledger="macro_loader_sync.schema_migrations", versions=tuple(range(1, 39))
+    )
+    PostgresGoldSchemaMigrator(_admin_config(), connection_factory=Factory(connection)).migrate()
+
+    queries = _execute_queries(connection)
+    mutations = [
+        query
+        for query in queries
+        if query.startswith(("DROP", "ALTER", "DELETE", "UPDATE", "TRUNCATE", "INSERT"))
+    ]
+    assert mutations == [
+        "DROP FUNCTION IF EXISTS macro_loader.refresh_macro_features_explicit()",
+        "DROP FUNCTION IF EXISTS macro_loader.refresh_macro_feature_values()",
+        "DROP MATERIALIZED VIEW IF EXISTS macro_loader.macro_features",
+        'INSERT INTO "macro_loader_sync"."schema_migrations" (version, applied_at_utc) '
+        "VALUES (%s, CURRENT_TIMESTAMP)",
+    ]
+    assert any(params == (39,) for kind, _, params in connection.events if kind == "execute")
+    assert queries.index(module._OWNED_TABLES_SQL) < queries.index(mutations[0])
+    assert queries.count(module._OWNED_TABLES_SQL) == 2
+    assert ("commit", None, None) in connection.events
+
+
+@pytest.mark.parametrize("versions", [(39,), tuple(range(1, 40))])
+def test_current_migration_is_idempotent(versions: tuple[int, ...]) -> None:
+    connection = FakeConnection(ledger="macro_loader_sync.schema_migrations", versions=versions)
+    PostgresGoldSchemaMigrator(_admin_config(), connection_factory=Factory(connection)).migrate()
+    queries = _execute_queries(connection)
+    assert not any(
+        query.startswith(("CREATE", "DROP", "ALTER", "DELETE", "UPDATE", "TRUNCATE", "INSERT"))
         for query in queries
     )
-    assert "TRUNCATE TABLE" not in module._FEATURE_VALUE_REFRESH_FUNCTION
-    assert "REFRESH MATERIALIZED VIEW" in module._FEATURE_VALUE_REFRESH_FUNCTION
-    assert module._FEATURE_VALUE_SOURCE_SQL in module._FEATURE_VALUES_DDL
-    assert "CREATE TEMP TABLE macro_feature_values_staging" not in (
-        module._FEATURE_VALUE_REFRESH_FUNCTION
-    )
-    assert all(
-        "macro_loader.refresh_macro_feature_values()" not in query
-        for _, _, query in module._FEATURE_VALUE_POPULATION_QUERIES
-    )
-    assert 'DROP TABLE IF EXISTS "macro_loader"."macro_raw"' in ddl
-    assert "to_regclass('macro_loader.macro_features_daily')" in ddl
-    assert 'ALTER TABLE "macro_loader"."macro_features_daily" RENAME TO "macro_raw"' in ddl
-    assert 'CREATE SCHEMA IF NOT EXISTS "macro_loader_retired"' in ddl
-    assert 'CREATE SCHEMA IF NOT EXISTS "macro_loader"' not in ddl
-    assert all(table.name != "fed_policy_features_daily" for table in module._SCHEMA_SPECIFICATION)
     assert ("commit", None, None) in connection.events
+
+
+@pytest.mark.parametrize(
+    ("versions", "object_count"),
+    [((), 1), ((38,), 0), (tuple(range(1, 38)), 0), ((40,), 0)],
+)
+def test_migration_rejects_unversioned_objects_and_incompatible_ledgers(
+    versions: tuple[int, ...], object_count: int
+) -> None:
+    connection = FakeConnection(
+        ledger="macro_loader_sync.schema_migrations" if versions else None,
+        versions=versions,
+        object_count=object_count,
+    )
+    with pytest.raises(PostgresGoldRepositoryError, match="schema migration"):
+        PostgresGoldSchemaMigrator(
+            _admin_config(), connection_factory=Factory(connection)
+        ).migrate()
+    assert not any(
+        query.startswith(("CREATE", "DROP", "ALTER", "DELETE", "UPDATE", "TRUNCATE", "INSERT"))
+        for query in _execute_queries(connection)
+    )
+    assert ("rollback", None, None) in connection.events
+    assert ("commit", None, None) not in connection.events
+
+
+def test_upgrade_rejects_raw_schema_drift_before_removing_objects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connection = FakeConnection(
+        ledger="macro_loader_sync.schema_migrations", versions=tuple(range(1, 39))
+    )
+
+    def reject_schema(cursor: object) -> None:
+        raise ValueError("raw schema drift")
+
+    monkeypatch.setattr(module.PostgresGoldSyncRepository, "_assert_schema_contract", reject_schema)
+    with pytest.raises(PostgresGoldRepositoryError, match="schema migration"):
+        PostgresGoldSchemaMigrator(
+            _admin_config(), connection_factory=Factory(connection)
+        ).migrate()
+    assert not any(
+        query.startswith(("DROP", "ALTER", "DELETE", "UPDATE", "TRUNCATE", "INSERT"))
+        for query in _execute_queries(connection)
+    )
+    assert ("rollback", None, None) in connection.events
+    assert ("commit", None, None) not in connection.events
+
+
+def test_upgrade_failure_rolls_back_without_recording_version() -> None:
+    connection = FakeConnection(
+        ledger="macro_loader_sync.schema_migrations",
+        versions=tuple(range(1, 39)),
+        fail_on="DROP MATERIALIZED VIEW",
+    )
+    with pytest.raises(PostgresGoldRepositoryError, match="schema migration") as error:
+        PostgresGoldSchemaMigrator(
+            _admin_config(), connection_factory=Factory(connection)
+        ).migrate()
+    assert "repo-secret" not in str(error.value)
+    assert not any(params == (39,) for kind, _, params in connection.events if kind == "execute")
+    assert ("rollback", None, None) in connection.events
+    assert ("commit", None, None) not in connection.events
 
 
 def test_admin_migration_timeout_is_bounded_and_longer_than_runtime_sync() -> None:
@@ -554,220 +508,25 @@ def test_admin_migration_timeout_is_bounded_and_longer_than_runtime_sync() -> No
 
     assert admin.timeout_policy.statement_timeout_ms == 900_000
     assert admin.timeout_policy.statement_timeout_ms > runtime.statement_timeout_ms == 300_000
-    assert module.POSTGRES_FEATURE_REFRESH_TIMEOUT_MS == 900_000
 
 
-@pytest.mark.parametrize("version", (24, 25, 28, 30))
-def test_intermediate_legacy_view_publication_is_deferred_until_cutover(version: int) -> None:
-    assert module._defer_intermediate_feature_view_statement(
-        version, module._LEGACY_FEATURES_VIEW_REBUILD_MIGRATION[0]
-    )
-    assert module._defer_intermediate_feature_view_statement(
-        version, module._LEGACY_FEATURES_VIEW_REBUILD_MIGRATION[1]
-    )
-    assert not module._defer_intermediate_feature_view_statement(version, "SELECT 1")
-
-
-def test_feature_view_publication_is_not_deferred_at_or_after_cutover() -> None:
-    drop_view = module._LEGACY_FEATURES_VIEW_REBUILD_MIGRATION[0]
-
-    assert not module._defer_intermediate_feature_view_statement(23, drop_view)
-    assert not module._defer_intermediate_feature_view_statement(31, drop_view)
-    assert not module._defer_intermediate_feature_view_statement(32, drop_view)
-
-
-def test_retirement_migration_archives_fed_data_before_removing_active_columns() -> None:
-    migration = module._RETIRED_FED_ARCHIVE_MIGRATION
-    sql = "\n".join(migration)
-    assert 'CREATE SCHEMA IF NOT EXISTS "macro_loader_retired"' in sql
-    assert '"fed_macro_raw"' in sql
-    assert '"fed_macro_features"' in sql
-    assert '"fed_policy_features_daily"' in sql
-    assert 'INSERT INTO "macro_loader_retired"."fed_policy_sync_state"' in sql
-    assert 'INSERT INTO "macro_loader_retired"."fed_policy_row_hashes"' in sql
-    assert 'DELETE FROM "macro_loader_sync"."gold_sync_state"' in sql
-    assert 'DELETE FROM "macro_loader_sync"."gold_row_hashes"' in sql
-    assert 'REVOKE ALL ON SCHEMA "macro_loader_retired" FROM PUBLIC' in sql
-    assert '"macro_reader"' in sql and '"macro_writer"' in sql
-    assert sql.index('INSERT INTO "macro_loader_retired"."fed_macro_raw"') < sql.index(
-        'DROP COLUMN IF EXISTS "fed_next_expected_move_bp"'
-    )
-    assert sql.index('INSERT INTO "macro_loader_retired"."fed_policy_features_daily"') < sql.index(
-        'DROP TABLE IF EXISTS "macro_loader_sync"."fed_policy_features_daily"'
-    )
-    assert 'DROP COLUMN IF EXISTS "available_at_utc"' not in sql
-    assert module._LEGACY_FEATURES_VIEW_DDL in migration
-    feature_migration = "\n".join(module._MIGRATIONS[24])
-    assert module._LEGACY_FEATURES_VIEW_DDL in feature_migration
-
-    ohlc_feature_migration = "\n".join(module._MIGRATIONS[25])
-    assert module._LEGACY_FEATURES_VIEW_DDL in ohlc_feature_migration
-    assert f"version={module.MACRO_FEATURE_VIEW_VERSION}" in ohlc_feature_migration
-    assert module.MACRO_FEATURE_VIEW_FINGERPRINT in ohlc_feature_migration
-    legacy_migration = "\n".join(module._FED_POLICY_RENAME_MIGRATION)
-    assert (
-        'CREATE TABLE IF NOT EXISTS "macro_loader_retired"."fed_legacy_raw_columns"'
-        in legacy_migration
-    )
-    assert legacy_migration.index("INSERT INTO") < legacy_migration.index(
-        'DROP COLUMN IF EXISTS "fed_3m_expected_move_bp"'
-    )
-    assert "to_regclass('macro_loader.macro_raw') IS NOT NULL" in legacy_migration
-
-
-def test_legacy_view_migration_adds_ohlc_columns_before_rebuilding_the_view() -> None:
-    legacy_upgrade_migration = module._MIGRATIONS[23]
-
-    assert legacy_upgrade_migration[0] == module._AVAILABLE_AT_COLUMN_MIGRATION[0]
-    assert legacy_upgrade_migration[1] == module._OHLC_COLUMN_MIGRATION[0]
-    assert legacy_upgrade_migration[2] == module._LEGACY_FEATURES_VIEW_REBUILD_MIGRATION[0]
-    assert "GENERATED ALWAYS AS" in legacy_upgrade_migration[0]
-    assert all(
-        f'ADD COLUMN IF NOT EXISTS "{column}" DOUBLE PRECISION NULL' in legacy_upgrade_migration[1]
-        for column in module.POSTGRES_OHLC_COLUMNS
-    )
-
-
-def test_latest_migrations_add_generated_availability_before_rebuilding_the_view() -> None:
-    availability_migration_index = next(
-        index
-        for index, migration in enumerate(module._MIGRATIONS)
-        if any(module._AVAILABLE_AT_COLUMN_MIGRATION[0] in statement for statement in migration)
-    )
-    availability_sql = "\n".join(module._MIGRATIONS[availability_migration_index])
-
-    assert '"available_at_utc"' in availability_sql
-    assert "GENERATED ALWAYS AS" in availability_sql
-    assert "TIMESTAMPTZ(6)" in availability_sql
-    feature_views_migration_index = next(
-        index
-        for index, migration in enumerate(module._MIGRATIONS)
-        if module._FEATURES_VIEW_DDL in migration
-        and module._EXTENDED_FEATURES_VIEW_DDL in migration
-    )
-    feature_views_migration = "\n".join(module._MIGRATIONS[feature_views_migration_index])
-    drift_cleanup = "\n".join(module._RETIRED_FED_DRIFT_CLEANUP_MIGRATION)
-    feature_values_migration = "\n".join(module._FEATURE_VALUES_MIGRATION)
-    feature_values_population_migration = "\n".join(
-        next(
-            migration
-            for migration in module._MIGRATIONS
-            if module._FEATURE_VALUE_REFRESH_FUNCTION in migration
-            and module._FEATURE_VALUE_REFRESH_CALL in migration
-        )
-    )
-    retire_feature_views_migration = "\n".join(module._RETIRE_WIDE_FEATURE_VIEWS_MIGRATION)
-    source_observation_rebuild = "\n".join(
-        module._FEATURE_VALUES_SOURCE_OBSERVATION_REBUILD_MIGRATION
-    )
-    assert availability_migration_index < feature_views_migration_index
-    assert module._FEATURES_VIEW_DDL in feature_views_migration
-    assert "version=17" in feature_views_migration
-    assert module.MACRO_FEATURE_VIEW_FINGERPRINT in feature_views_migration
-    assert module._EXTENDED_FEATURES_VIEW_DDL in feature_views_migration
-    assert "version=2" in feature_views_migration
-    assert module.EXTENDED_MACRO_FEATURE_VIEW_FINGERPRINT in feature_views_migration
-    assert module._RETIRED_FED_ARCHIVE_MIGRATION[:24] == module._RETIRED_FED_DRIFT_CLEANUP_MIGRATION
-    assert 'INSERT INTO "macro_loader_retired"."fed_policy_features_daily"' in drift_cleanup
-    assert 'DROP TABLE IF EXISTS "macro_loader_sync"."fed_policy_features_daily"' in drift_cleanup
-    assert module._FEATURES_VIEW_DDL not in drift_cleanup
-    assert module._FEATURE_VALUES_DDL in feature_values_migration
-    assert "refresh_macro_feature_values" in feature_values_migration
-    assert module._FEATURE_VALUE_REFRESH_CALL not in feature_values_migration
-    assert module._FEATURE_VALUE_REFRESH_FUNCTION in feature_values_population_migration
-    assert module._FEATURE_VALUE_REFRESH_CALL in feature_values_population_migration
-    assert "ALTER MATERIALIZED VIEW" in retire_feature_views_migration
-    assert "RENAME TO macro_features" in retire_feature_views_migration
-    assert 'DROP MATERIALIZED VIEW "macro_loader"."macro_features"' in (source_observation_rebuild)
-    assert (
-        module._FEATURE_VALUES_DDL.replace(module._FEATURE_VALUES, module._PUBLISHED_FEATURES_VIEW)
-        in source_observation_rebuild
-    )
-    assert 'REFRESH MATERIALIZED VIEW "macro_loader"."macro_features"' in (
-        source_observation_rebuild
-    )
-    null_reset_rebuild = "\n".join(module._FEATURE_VALUES_NULL_RESET_REBUILD_MIGRATION)
-    null_reset_published_ddl = module._FEATURE_VALUES_NULL_RESET_DDL.replace(
-        module._FEATURE_VALUES, module._PUBLISHED_FEATURES_VIEW
-    )
-    assert null_reset_published_ddl in null_reset_rebuild
-    assert "REFRESH MATERIALIZED VIEW" in null_reset_rebuild
-    assert "ema_source" not in source_observation_rebuild
-    assert "ema_source" in null_reset_rebuild
-    assert 'THEN ln(CASE WHEN level / "lag_1" > 0' in null_reset_rebuild
-    assert 'THEN ln(raw."vix_level") END AS "vix_log_level"' in source_observation_rebuild
-    assert "DROP MATERIALIZED VIEW IF EXISTS" in retire_feature_views_migration
-    assert "macro_features_extended" in retire_feature_views_migration
-
-
-def test_long_feature_values_projection_preserves_types_and_omits_nulls() -> None:
-    statements = "\n".join(module._FEATURE_VALUES_MIGRATION)
-    assert len(module.FEATURE_VALUE_NAMES) == 1720
-    assert module._FEATURE_VALUES_DDL.startswith("CREATE MATERIALIZED VIEW IF NOT EXISTS")
-    assert "WITH NO DATA" in module._FEATURE_VALUES_DDL
-    assert "UNIQUE INDEX" in module._FEATURE_VALUES_UNIQUE_INDEX
-    assert "WHEN 'true' THEN 1.0::double precision" in module._FEATURE_VALUE_SOURCE_SQL
-    assert "WHEN 'false' THEN 0.0::double precision" in module._FEATURE_VALUE_SOURCE_SQL
-    assert module._FEATURES_VIEW not in module._FEATURE_VALUE_SOURCE_SQL
-    assert module._EXTENDED_FEATURES_VIEW not in module._FEATURE_VALUE_SOURCE_SQL
-    assert "macro_feature_raw_projection" not in module._FEATURE_VALUE_SOURCE_SQL
-    assert "macro_feature_transform_" not in module._FEATURE_VALUE_SOURCE_SQL
-    assert '"macro_loader"."macro_raw_vix"' in module._FEATURE_VALUE_SOURCE_SQL
-    assert '"macro_loader"."macro_raw_us_5y"' in module._FEATURE_VALUE_SOURCE_SQL
-    assert "jsonb_typeof(fields.value) = 'boolean'" in module._FEATURE_VALUE_SOURCE_SQL
-    assert "jsonb_typeof(fields.value) = 'number'" in module._FEATURE_VALUE_SOURCE_SQL
-    assert len(module._FEATURE_VALUE_POPULATION_QUERIES) == 26
-    assert sum(len(names) for _, names, _ in module._FEATURE_VALUE_POPULATION_QUERIES) == len(
-        module.FEATURE_VALUE_NAMES
-    )
-    assert all(
-        "fields.value AS value" in query
-        and "value <> 'null'::jsonb" in query
-        and "jsonb_typeof(value) = 'number'" in query
-        for _, _, query in module._FEATURE_VALUE_POPULATION_QUERIES
-    )
-    assert "value <> 'null'::jsonb" not in module._FEATURE_VALUE_SOURCE_SQL
-    assert "raw_ohlc" not in module._FEATURE_VALUE_SOURCE_SQL
-    assert "(feature_name, timestamp_m1)" in module._FEATURE_VALUES_INDEX
-    assert "REFRESH MATERIALIZED VIEW" in module._FEATURE_VALUE_REFRESH_FUNCTION
-    assert "PERFORM macro_loader.refresh_macro_feature_values()" in (
-        module._FEATURE_VALUES_REFRESH_FUNCTION
-    )
-    assert "GRANT SELECT ON" in statements
-    assert "REVOKE INSERT, UPDATE, DELETE, TRUNCATE" in statements
-
-
-def test_feature_table_cutover_migration_backfills_all_registered_series_and_drops_wide_table() -> (
-    None
-):
-    statements = module._FEATURE_RAW_TABLE_MIGRATION
-    table_creates = tuple(
-        statement for statement in statements if statement.startswith("CREATE TABLE IF NOT EXISTS")
-    )
-    backfills = tuple(statement for statement in statements if statement.startswith("INSERT INTO"))
-
+def test_raw_schema_has_one_table_per_registered_series() -> None:
     assert len(module.POSTGRES_RAW_TABLES) == 25
-    assert tuple(
-        spec.name
+    raw_specs = tuple(
+        spec
         for spec in module._SCHEMA_SPECIFICATION
-        if spec.schema == module.POSTGRES_CONSUMER_SCHEMA and spec.name.startswith("macro_raw_")
-    ) == tuple(module.POSTGRES_RAW_TABLES)
-    assert len(table_creates) == len(module.POSTGRES_RAW_TABLES)
-    assert len(backfills) == len(module.POSTGRES_RAW_TABLES)
-    assert all("TIMESTAMPTZ(6) NOT NULL PRIMARY KEY" in statement for statement in table_creates)
-    assert all("GENERATED ALWAYS AS" in statement for statement in table_creates)
-    assert all('FROM "macro_loader"."macro_raw"' in statement for statement in backfills)
-    euro_oas = next(sql for sql in backfills if "macro_raw_euro_hy_oas" in sql)
-    assert '"euro_hy_oas_level"' in euro_oas
-    assert '"euro_hy_yield_level"' in next(
-        sql for sql in backfills if "macro_raw_euro_hy_yield" in sql
+        if spec.schema == "macro_loader" and spec.name.startswith("macro_raw_")
     )
-    assert statements.index('DROP TABLE "macro_loader"."macro_raw"') > max(
-        statements.index(sql) for sql in backfills
-    )
-    assert statements[-1] == module._FEATURES_VIEW_REBUILD_MIGRATION[-1]
-    assert 'FROM "macro_loader"."macro_raw"' not in module._CONSUMER_ROWS_SQL
-    assert 'FROM "macro_loader"."macro_raw"' not in module._FEATURES_VIEW_DDL
+    assert tuple(spec.name for spec in raw_specs) == tuple(module.POSTGRES_RAW_TABLES)
+    for spec in raw_specs:
+        assert spec.primary_key == ("timestamp_m1",)
+        assert tuple(column.name for column in spec.columns[:2]) == (
+            "timestamp_m1",
+            "available_at_utc",
+        )
+        assert spec.columns[0].data_type == "timestamp with time zone"
+        assert spec.columns[0].precision == 6
+        assert not spec.columns[0].nullable
 
 
 def test_feature_row_writer_routes_scalar_and_ohlc_values_to_their_own_tables() -> None:
@@ -805,69 +564,18 @@ def test_feature_row_writer_rejects_divergent_ohlc_close_and_level() -> None:
         module._apply_feature_row(RecordingCursor(), GoldRowPayload(_ts(1), tuple(values)))
 
 
-def test_ohlc_migration_is_additive_and_schema_contract_preserves_available_at_order() -> None:
-    migration = "\n".join(module._MIGRATIONS[24])
+def test_raw_ohlc_schema_preserves_available_at_and_field_order() -> None:
     raw_spec = next(
         spec
         for spec in module._SCHEMA_SPECIFICATION
         if spec.schema == "macro_loader" and spec.name == "macro_raw_vix"
     )
     names = tuple(column.name for column in raw_spec.columns)
-    expected_raw_ohlc = tuple(f"vix_{field}" for field in module.OHLC_FIELDS)
-
-    assert names.index("available_at_utc") < names.index("open")
+    assert names[:2] == ("timestamp_m1", "available_at_utc")
     assert tuple(name for name in names if name in module.OHLC_FIELDS) == module.OHLC_FIELDS
-    assert all(
-        f'"{column}" DOUBLE PRECISION NULL' in module._CONSUMER_DDL for column in expected_raw_ohlc
-    )
-    assert tuple(
-        migration.index(f'ADD COLUMN IF NOT EXISTS "{column}" DOUBLE PRECISION NULL')
-        for column in expected_raw_ohlc
-    ) == tuple(
-        sorted(
-            migration.index(f'ADD COLUMN IF NOT EXISTS "{column}" DOUBLE PRECISION NULL')
-            for column in expected_raw_ohlc
-        )
-    )
-    assert "DROP TABLE" not in migration
-    assert "DELETE FROM" not in migration
-    assert module._LEGACY_FEATURES_VIEW_DDL in module._MIGRATIONS[24]
-    prior_euro_hy_migration = "\n".join(
-        next(
-            migration
-            for migration in module._MIGRATIONS
-            if 'ADD COLUMN IF NOT EXISTS "euro_hy_total_return_level"' in "\n".join(migration)
-        )
-    )
-    vstoxx_migration = "\n".join(
-        next(
-            migration
-            for migration in module._MIGRATIONS
-            if 'ADD COLUMN IF NOT EXISTS "vstoxx1m_level"' in "\n".join(migration)
-        )
-    )
-    assert 'ADD COLUMN IF NOT EXISTS "vstoxx1m_level" DOUBLE PRECISION NULL' in vstoxx_migration
-    assert 'ADD COLUMN IF NOT EXISTS "euro_hy_total_return_level" DOUBLE PRECISION NULL' in (
-        prior_euro_hy_migration
-    )
-    treasury_migration = "\n".join(
-        next(
-            migration
-            for migration in module._MIGRATIONS
-            if 'ADD COLUMN IF NOT EXISTS "us_3m_level"' in "\n".join(migration)
-        )
-    )
-    assert 'ADD COLUMN IF NOT EXISTS "us_3m_level" DOUBLE PRECISION NULL' in treasury_migration
-    assert 'ADD COLUMN IF NOT EXISTS "us_5y_level" DOUBLE PRECISION NULL' in treasury_migration
-    assert treasury_migration.count("ADD COLUMN IF NOT EXISTS") == 2
-    cutover_migration = "\n".join(module._FEATURE_RAW_TABLE_MIGRATION)
-    assert 'DROP TABLE "macro_loader"."macro_raw"' in cutover_migration
-    assert 'INSERT INTO "macro_loader"."macro_raw_euro_hy_oas"' in cutover_migration
-    assert "macro_raw_vix" in cutover_migration and "macro_raw_usd_broad" in cutover_migration
-    assert len(module.POSTGRES_RAW_TABLES) == 25
-    assert not any(spec.name == "macro_raw" for spec in module._SCHEMA_SPECIFICATION)
-    extended_migration = "\n".join(module._EXTENDED_FEATURES_MIGRATION)
-    assert "macro_features_extended" in extended_migration
+    for column in raw_spec.columns[2:]:
+        assert column.data_type == "double precision"
+        assert column.nullable
 
 
 @pytest.mark.parametrize(
@@ -885,10 +593,7 @@ def test_generated_availability_contract_fails_closed(
         def execute(self, query: str, params: object = None) -> None:
             assert query == module._GENERATED_AVAILABILITY_SQL
             assert params is not None and params[0] == "macro_loader"
-            assert params[1] in (
-                *module.POSTGRES_RAW_TABLES,
-                module.POSTGRES_FEATURE_VALUES_TABLE,
-            )
+            assert params[1] in module.POSTGRES_RAW_TABLES
 
         def fetchone(self) -> tuple[str, str] | None:
             return metadata
@@ -909,10 +614,7 @@ def test_generated_availability_accepts_postgres_at_time_zone_deparser() -> None
         def execute(self, query: str, params: object = None) -> None:
             assert query == module._GENERATED_AVAILABILITY_SQL
             assert params is not None and params[0] == "macro_loader"
-            assert params[1] in (
-                *module.POSTGRES_RAW_TABLES,
-                module.POSTGRES_FEATURE_VALUES_TABLE,
-            )
+            assert params[1] in module.POSTGRES_RAW_TABLES
 
         def fetchone(self) -> tuple[str, str]:
             return ("ALWAYS", expression)
@@ -920,64 +622,10 @@ def test_generated_availability_accepts_postgres_at_time_zone_deparser() -> None
     module._assert_generated_availability(MetadataCursor())
 
 
-def test_macro_features_materialized_view_projects_non_fed_derived_features() -> None:
-    ddl = module._FEATURES_VIEW_DDL
-
-    assert 'CREATE MATERIALIZED VIEW IF NOT EXISTS "macro_loader"."macro_features"' in ddl
-    assert '"macro_loader"."macro_raw_vix"' in ddl
-    assert '"macro_loader"."macro_raw_usd_broad"' in ddl
-    assert 'FROM "macro_loader"."macro_raw"' not in ddl
-    assert module._FEATURES_VIEW_COLUMNS_EXPECTED[:2] == (
-        "timestamp_m1",
-        "available_at_utc",
-    )
-    assert 'raw."available_at_utc" AS "available_at_utc"' in ddl
-    assert "2010-01-01" not in ddl
-    assert len(module._FEATURES_VIEW_COLUMNS) == len(module.FEATURE_COLUMNS) - 1
-    assert not any(column.startswith("fed_") for column in module._FEATURES_VIEW_COLUMNS)
-    assert not any(origin in ddl for origin in module._RETIRED_FED_ORIGIN_COLUMNS)
-    assert all(
-        column.endswith("_log_level")
-        for column in module._FEATURES_VIEW_COLUMNS[: len(module.PRICE_FEATURE_SERIES)]
-    )
-    assert 'THEN ln(raw."vix_level") END AS "vix_log_level"' in ddl
-    assert 'AS "vix_delta_1obs"' in ddl
-    assert 'AS "vix9d_delta_1obs"' in ddl
-    assert 'AS "vix9d_vix_ratio"' in ddl
-    assert 'AS "vix9d_vix3m_log_ratio"' in ddl
-    assert 'AS "vix_log_return_1obs"' in ddl
-    assert 'AS "vix_return_geom_5obs_pct"' in ddl
-    assert 'AS "vix_return_mean_5obs"' in ddl
-    assert 'AS "vix_volatility_40obs"' in ddl
-    assert 'AS "vix_sma_ratio_5_20"' in ddl
-    assert 'AS "vix_rsi_7obs"' in ddl
-    assert "WITH RECURSIVE input AS" in ddl
-    assert "power(" not in ddl
-    assert "coalesce(gains[1], 0.0)" in ddl
-    assert "state.valid_count + 1 >= 7" in ddl
-    assert 'corr(change, "change_lag_20") OVER window_120 IS NULL THEN NULL ELSE greatest' in ddl
-    assert 'AS "vix_roc_20obs"' in ddl
-    assert 'AS "vix_drawdown_60obs"' in ddl
-    assert 'AS "vix_return_geom_240obs_pct"' not in ddl
-    assert 'AS "vix_return_geom_25obs_pct"' not in ddl
-    assert 'AS "usd_broad_log_return_20obs"' in ddl
-    assert "WHERE FALSE" not in ddl
-    assert '"estr_return_geom_10obs_pct"' not in ddl
-    assert 'raw."estr_level" AS "estr_level"' not in ddl
-
-
-def test_gold_sync_sql_contains_only_non_fed_raw_columns() -> None:
-    assert not any(
-        f'"{column}"' in module._INSERT_ROW_SQL for column in module._RETIRED_FED_ORIGIN_COLUMNS
-    )
-    assert not any(
-        f'"{column}"' in module._UPDATE_ROW_SQL for column in module._RETIRED_FED_ORIGIN_COLUMNS
-    )
-    assert not any(
-        f'"{column}"' in module._CONSUMER_ROWS_SQL for column in module._RETIRED_FED_ORIGIN_COLUMNS
-    )
+def test_gold_sync_sql_reads_registered_raw_series() -> None:
+    for table in module.POSTGRES_RAW_TABLES:
+        assert f'"macro_loader"."{table}"' in module._CONSUMER_ROWS_SQL
     assert '"vix_level" IS NOT NULL' in module._CONSUMER_ROWS_SQL
-    assert "per-feature upserts" in module._INSERT_ROW_SQL
     assert '"vix_level" IS NOT NULL' in module._TARGET_SUMMARY_SQL
 
 
@@ -1158,19 +806,13 @@ def test_apply_delta_is_locked_exact_and_state_is_last_before_commit(
     assert lock_index < insert_index < delete_index < summary_index < state_index
     assert sum(query.startswith('INSERT INTO "macro_loader"."macro_raw_') for query in queries) > 0
     assert sum(query.startswith('DELETE FROM "macro_loader"."macro_raw_') for query in queries) > 0
-    assert "SELECT macro_loader.refresh_macro_features_explicit()" in queries
-    refresh_index = queries.index("SELECT macro_loader.refresh_macro_features_explicit()")
-    assert queries[refresh_index - 1] == "SET LOCAL statement_timeout = '900000ms'"
+    assert not any("refresh" in query.lower() for query in queries)
     assert not any(query.startswith("TRUNCATE TABLE") for query in queries)
     assert ("commit", None, None) in connection.events
     assert ("rollback", None, None) not in connection.events
     assert (
         "postgres delta transaction started dataset_id=macro_features_daily inserted=1 "
         "updated=1 deleted=1" in caplog.text
-    )
-    assert (
-        "postgres feature materialized-view refresh completed view=macro_loader.macro_features"
-        in caplog.text
     )
     assert "postgres delta transaction committed" in caplog.text
     assert "repo-secret" not in caplog.text
@@ -1397,3 +1039,50 @@ def test_unsupported_dataset_and_missing_digest_fail_before_mutation() -> None:
             GoldDeltaPlan((row,), (), (), (), ()),
             _state(count=1, minimum=_ts(1), maximum=_ts(1)),
         )
+
+
+@pytest.mark.parametrize(
+    "cutover", [(False, False, False), (True, True, False), (True, False, True), None]
+)
+@pytest.mark.parametrize("path", ["preflight", "locked", "delta"])
+def test_runtime_cutover_guard_fails_closed_before_mutation(
+    cutover: tuple[object, ...] | None, path: str
+) -> None:
+    connection = FakeConnection(cutover=cutover)
+    repository = PostgresGoldSyncRepository(_config(), connection_factory=Factory(connection))
+    invoked = False
+
+    def operation(transaction: GoldSyncTransaction) -> None:
+        nonlocal invoked
+        invoked = True
+
+    with pytest.raises(PostgresGoldRepositoryError):
+        if path == "preflight":
+            repository.preflight_schema()
+        elif path == "locked":
+            repository.run_locked(operation)
+        else:
+            repository.apply_delta(
+                POSTGRES_DATASET_ID, GoldDeltaPlan((), (), (), (), ()), _state(count=0)
+            )
+    queries = _execute_queries(connection)
+    assert not invoked
+    assert not any(query.startswith(("INSERT", "UPDATE", "DELETE")) for query in queries)
+    assert ("rollback", None, None) in connection.events
+    if path != "preflight":
+        assert queries.index(module._CURRENT_CUTOVER_SQL) > next(
+            i for i, query in enumerate(queries) if "pg_advisory_xact_lock" in query
+        )
+
+
+def test_migration_checks_cutover_after_raw_validation_and_rolls_back_if_incomplete() -> None:
+    connection = FakeConnection(
+        ledger="macro_loader_sync.schema_migrations", versions=(39,), cutover=(True, False, True)
+    )
+    with pytest.raises(PostgresGoldRepositoryError, match="schema migration"):
+        PostgresGoldSchemaMigrator(
+            _admin_config(), connection_factory=Factory(connection)
+        ).migrate()
+    queries = _execute_queries(connection)
+    assert queries.index(module._CURRENT_CUTOVER_SQL) > queries.index(module._OWNED_TABLES_SQL)
+    assert ("rollback", None, None) in connection.events

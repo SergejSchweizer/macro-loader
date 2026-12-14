@@ -105,6 +105,10 @@ class FilesystemGoldFrameSource:
 
     @staticmethod
     def _validate_manifest(payload: dict[str, object], record: GoldCatalogRecord) -> None:
+        if type(payload.get("manifest_version")) is not int or payload["manifest_version"] != (
+            CURRENT_MANIFEST_VERSION
+        ):
+            raise ValueError("unsupported Gold build manifest version; publish a new Gold bundle")
         expected_data = f"versions/build_id={record.build_id}/data.parquet"
         expected_manifest = f"versions/build_id={record.build_id}/manifest.json"
         expected_plot = f"versions/build_id={record.build_id}/feature_profile.png"
@@ -112,7 +116,6 @@ class FilesystemGoldFrameSource:
             "dataset_id": record.dataset_id,
             "build_id": record.build_id,
             "artifact_state": "built",
-            "manifest_version": CURRENT_MANIFEST_VERSION,
             "schema_version": record.schema_version,
             "feature_version": record.feature_version,
             "row_count": record.row_count,

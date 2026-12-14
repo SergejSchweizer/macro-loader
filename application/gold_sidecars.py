@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -18,62 +18,13 @@ from application.gold_frame import (
     GOLD_SOURCE_SERIES,
     SilverInputSignature,
 )
-from application.macro_features import MACRO_POLICY, MacroFeaturePolicy, macro_delta_lags
-from application.momentum_features import MOMENTUM_POLICY, MomentumFeaturePolicy
-from application.return_features import RETURN_WINDOWS
-from application.volatility_features import VOLATILITY_POLICY, VolatilityFeaturePolicy
 
 _DATASET_ID = "macro_features_daily"
 _GIT_HASH_RE = re.compile(r"^[0-9a-f]{40,64}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _TEST_GIT_FALLBACK = "0" * 40
-CURRENT_MANIFEST_VERSION = 2
-LEGACY_MANIFEST_VERSION = 1
-
-
-def gold_formula_parameters(
-    volatility_policy: VolatilityFeaturePolicy = VOLATILITY_POLICY,
-    macro_policy: MacroFeaturePolicy = MACRO_POLICY,
-    momentum_policy: MomentumFeaturePolicy = MOMENTUM_POLICY,
-) -> dict[str, object]:
-    """Return every policy and expression semantic that defines Gold feature values."""
-    return {
-        "cross_series_alignment": "same timestamp only",
-        "missing_data_policy": "no fill interpolation centered window or asof carry",
-        "observation_delta_semantics": "source-unit absolute difference over valid observations",
-        "volatility_delta_lags": list(volatility_policy.delta_lags),
-        "macro_delta_lags": {
-            series_id: list(lags) for series_id, lags in macro_delta_lags(macro_policy).items()
-        },
-        "volatility_zscore": {
-            "ddof": volatility_policy.zscore_ddof,
-            "window_observations": volatility_policy.zscore_window,
-        },
-        "term_structure_features": [
-            "vix9d_vix_ratio",
-            "vix_vix3m_ratio",
-            "vix3m_minus_vix",
-            "vix6m_minus_vix",
-            "vix1y_minus_vix",
-            "us_10y_minus_us_2y",
-        ],
-        "ratio_missing_value_rule": "null unless numerator and positive denominator exist",
-        "momentum_autocorrelation": {
-            "lags_and_windows": [list(item) for item in momentum_policy.lag_windows],
-            "input": "one-observation source-unit changes",
-            "negative_values": "clipped to zero",
-            "ddof": momentum_policy.ddof,
-        },
-        "rolling_geometric_returns": {
-            "windows_observations": list(RETURN_WINDOWS),
-            "input": "one-observation simple returns derived from strictly positive levels",
-            "output": "cumulative geometric return as a decimal fraction",
-            "invalid_transition": "null",
-        },
-    }
-
-
-GOLD_FORMULA_PARAMETERS = gold_formula_parameters()
+# Version 3 identifies the raw-column hash contract without retired formula metadata.
+CURRENT_MANIFEST_VERSION = 3
 
 
 def _utc_text(value: datetime) -> str:
@@ -93,14 +44,12 @@ def feature_set_sha256(
     *,
     schema_version: int = GOLD_SCHEMA_VERSION,
     feature_version: int = GOLD_FEATURE_VERSION,
-    formula_parameters: Mapping[str, object] = GOLD_FORMULA_PARAMETERS,
 ) -> str:
-    """Hash semantic versions, ordered names/dtypes, and formula-policy parameters."""
+    """Hash semantic versions and ordered names/dtypes of the raw Gold columns."""
     columns = [{"dtype": str(frame.schema[column]), "name": column} for column in frame.columns]
     payload = {
         "columns": columns,
         "feature_version": feature_version,
-        "formula_parameters": dict(formula_parameters),
         "schema_version": schema_version,
     }
     return hashlib.sha256(_canonical_json(payload)).hexdigest()
@@ -180,7 +129,6 @@ class GoldSidecarBuilder:
         *,
         git_commit_hash: str | None,
         allow_test_git_fallback: bool = False,
-        formula_parameters: Mapping[str, object] = GOLD_FORMULA_PARAMETERS,
     ) -> None:
         resolved_git = git_commit_hash
         if resolved_git is None and allow_test_git_fallback:
@@ -190,7 +138,6 @@ class GoldSidecarBuilder:
         if _GIT_HASH_RE.fullmatch(resolved_git) is None:
             raise ValueError("git_commit_hash must be 40..64 lowercase hexadecimal characters")
         self._git_commit_hash = resolved_git
-        self._formula_parameters = dict(formula_parameters)
 
     def feature_set_hash(
         self,
@@ -203,7 +150,6 @@ class GoldSidecarBuilder:
             frame,
             schema_version=schema_version,
             feature_version=feature_version,
-            formula_parameters=self._formula_parameters,
         )
 
     def build(
@@ -216,7 +162,7 @@ class GoldSidecarBuilder:
         data_path: str,
         data_sha256: str,
         plot_path: str,
-        inputs: tuple[SilverInputSignature, ...] = (),
+        inputs: tuple[SilverInputSignature, ...],
         schema_version: int = GOLD_SCHEMA_VERSION,
         feature_version: int = GOLD_FEATURE_VERSION,
     ) -> GoldBuildManifest:
@@ -233,15 +179,12 @@ class GoldSidecarBuilder:
             raise TypeError("Gold sidecar min timestamp must be datetime")
         if maximum is not None and not isinstance(maximum, datetime):
             raise TypeError("Gold sidecar max timestamp must be datetime")
-        manifest_version = LEGACY_MANIFEST_VERSION
-        if inputs:
-            _validate_inputs(inputs)
-            manifest_version = CURRENT_MANIFEST_VERSION
+        _validate_inputs(inputs)
         return GoldBuildManifest(
             dataset_id=_DATASET_ID,
             build_id=build_id,
             artifact_state="built",
-            manifest_version=manifest_version,
+            manifest_version=CURRENT_MANIFEST_VERSION,
             schema_version=schema_version,
             feature_version=feature_version,
             started_at_utc=started,

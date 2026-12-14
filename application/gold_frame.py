@@ -10,12 +10,8 @@ from datetime import date
 
 import polars as pl
 
-from application.macro_features import MACRO_SERIES
-from application.momentum_features import momentum_feature_columns
 from application.registry import OHLC_FIELDS, OHLC_SERIES, SERIES_REGISTRY
-from application.return_features import return_feature_columns
 from application.silver import SILVER_SCHEMA
-from application.volatility_features import VOLATILITY_SERIES
 
 logger = logging.getLogger(__name__)
 
@@ -23,53 +19,6 @@ GOLD_SCHEMA_VERSION = 11
 GOLD_FEATURE_VERSION = 6
 GOLD_SOURCE_SERIES = tuple(SERIES_REGISTRY)
 
-_VOLATILITY_BASE_COLUMNS = tuple(
-    column
-    for series_id in VOLATILITY_SERIES
-    for column in (
-        f"{series_id}_level",
-        f"{series_id}_delta_1obs",
-        f"{series_id}_delta_5obs",
-        f"{series_id}_delta_20obs",
-        f"{series_id}_zscore_60obs",
-    )
-) + (
-    "vix9d_vix_ratio",
-    "vix_vix3m_ratio",
-    "vix3m_minus_vix",
-    "vix6m_minus_vix",
-    "vix1y_minus_vix",
-)
-VOLATILITY_FEATURE_COLUMNS = momentum_feature_columns(VOLATILITY_SERIES) + return_feature_columns(
-    VOLATILITY_SERIES
-)
-
-_MACRO_BASE_COLUMNS = (
-    "ciss_level",
-    "ciss_delta_1obs",
-    "ciss_delta_5obs",
-    "ciss_delta_20obs",
-    "euro_hy_oas_level",
-    "euro_hy_oas_delta_1obs",
-    "euro_hy_oas_delta_5obs",
-    "euro_hy_oas_delta_20obs",
-    "us_2y_level",
-    "us_2y_delta_1obs",
-    "us_2y_delta_20obs",
-    "us_10y_level",
-    "us_10y_delta_1obs",
-    "us_10y_delta_20obs",
-    "estr_level",
-    "estr_delta_1obs",
-    "estr_delta_20obs",
-    "usd_broad_level",
-    "usd_broad_delta_1obs",
-    "usd_broad_delta_20obs",
-    "us_10y_minus_us_2y",
-)
-MACRO_FEATURE_COLUMNS = momentum_feature_columns(MACRO_SERIES) + return_feature_columns(
-    MACRO_SERIES
-)
 GOLD_COLUMNS = (
     "timestamp_m1",
     *(f"{series_id}_level" for series_id in GOLD_SOURCE_SERIES),

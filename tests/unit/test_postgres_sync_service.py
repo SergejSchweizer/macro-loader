@@ -101,111 +101,6 @@ def _state(
     )
 
 
-def test_gold_schema_7_to_8_sync_state_is_an_allowed_full_row_upgrade() -> None:
-    frame = _frame((0, 1))
-    prior = _state(frame, schema_version=7, feature_version=6)
-    desired = _state(frame, schema_version=8, feature_version=6)
-
-    GoldPostgresDeltaSync._require_state_compatible(prior, desired)
-
-    assert GoldPostgresDeltaSync._is_schema_upgrade(prior, desired)
-
-
-def test_gold_schema_8_to_9_sync_state_is_an_allowed_full_row_upgrade() -> None:
-    frame = _frame((0, 1))
-    prior = _state(frame, schema_version=8, feature_version=6)
-    desired = _state(frame, schema_version=9, feature_version=6)
-
-    GoldPostgresDeltaSync._require_state_compatible(prior, desired)
-
-    assert GoldPostgresDeltaSync._is_schema_upgrade(prior, desired)
-
-
-def test_gold_schema_9_to_10_sync_state_is_an_allowed_full_row_upgrade() -> None:
-    frame = _frame((0, 1))
-    prior = _state(frame, schema_version=9, feature_version=6)
-    desired = _state(frame, schema_version=10, feature_version=6)
-
-    GoldPostgresDeltaSync._require_state_compatible(prior, desired)
-
-    assert GoldPostgresDeltaSync._is_schema_upgrade(prior, desired)
-
-
-def test_gold_schema_10_to_11_sync_state_is_an_allowed_full_row_upgrade() -> None:
-    frame = _frame((0, 1))
-    prior = _state(frame, schema_version=10, feature_version=6)
-    desired = _state(frame, schema_version=11, feature_version=6)
-
-    GoldPostgresDeltaSync._require_state_compatible(prior, desired)
-
-    assert GoldPostgresDeltaSync._is_schema_upgrade(prior, desired)
-
-
-def test_gold_schema_7_to_11_sync_state_is_an_allowed_accumulated_upgrade() -> None:
-    frame = _frame((0, 1))
-    prior = _state(frame, schema_version=7, feature_version=6)
-    desired = _state(frame, schema_version=11, feature_version=6)
-
-    GoldPostgresDeltaSync._require_state_compatible(prior, desired)
-
-    assert GoldPostgresDeltaSync._is_schema_upgrade(prior, desired)
-
-
-@pytest.mark.parametrize(
-    ("prior_schema", "prior_feature", "desired_schema", "desired_feature"),
-    [
-        (11, 6, 7, 6),  # backward transition
-        (7, 5, 11, 6),  # feature-version change
-        (7, 6, 12, 6),  # unsupported future schema
-        (6, 6, 11, 6),  # outside the schema-only upgrade interval
-    ],
-)
-def test_gold_schema_jump_rejects_unsupported_semantic_paths(
-    prior_schema: int,
-    prior_feature: int,
-    desired_schema: int,
-    desired_feature: int,
-) -> None:
-    frame = _frame((0, 1))
-    prior = _state(frame, schema_version=prior_schema, feature_version=prior_feature)
-    desired = _state(frame, schema_version=desired_schema, feature_version=desired_feature)
-
-    with pytest.raises(GoldSyncCompatibilityError, match="semantic versions"):
-        GoldPostgresDeltaSync._require_state_compatible(prior, desired)
-    assert not GoldPostgresDeltaSync._is_schema_upgrade(prior, desired)
-
-
-def test_schema_only_version_jump_reconciles_stale_rows_and_retries_atomically() -> None:
-    frame = _frame((0, 1))
-    _, current_digests = source_rows_and_digests(frame.select(list(POSTGRES_RAW_COLUMNS)))
-    stale_digests = tuple(
-        GoldRowDigest(digest.timestamp_m1, "c" * 64) for digest in current_digests
-    )
-    prior_state = _state(frame, schema_version=7, feature_version=6, data_sha256="a" * 64)
-    repository = FakeRepository(
-        state=prior_state,
-        digests=stale_digests,
-        consumer_digests=stale_digests,
-        fail_apply=True,
-    )
-    service, _ = _service(frame, repository, sha256="b" * 64)
-
-    with pytest.raises(RuntimeError, match="verification failed"):
-        service.sync()
-    assert repository.state == prior_state
-    assert repository.digests == stale_digests
-
-    repository.fail_apply = False
-    result = service.sync()
-
-    assert (result.inserted, result.updated, result.deleted, result.unchanged) == (0, 2, 0, 0)
-    plan, committed_state = repository.applied[0]
-    assert len(plan.updates) == 2
-    assert committed_state.schema_version == 11
-    assert committed_state.feature_version == 6
-    assert repository.digests == current_digests
-
-
 class FakeCatalog:
     def __init__(self, record: GoldCatalogRecord) -> None:
         self.record = record
@@ -323,6 +218,70 @@ def _service(
     return service, source
 
 
+@pytest.mark.parametrize(
+    ("schema_version", "feature_version"),
+    [
+        (GOLD_SCHEMA_VERSION - 1, GOLD_FEATURE_VERSION),
+        (7, GOLD_FEATURE_VERSION),
+        (GOLD_SCHEMA_VERSION, GOLD_FEATURE_VERSION - 1),
+        (GOLD_SCHEMA_VERSION - 1, GOLD_FEATURE_VERSION - 1),
+        (GOLD_SCHEMA_VERSION + 1, GOLD_FEATURE_VERSION),
+        (GOLD_SCHEMA_VERSION, GOLD_FEATURE_VERSION + 1),
+    ],
+)
+def test_stored_versions_must_match_current_gold_before_read_or_write(
+    schema_version: int, feature_version: int
+) -> None:
+    frame = _frame((0, 1))
+    _, digests = source_rows_and_digests(frame.select(list(POSTGRES_RAW_COLUMNS)))
+    prior = _state(frame, schema_version=schema_version, feature_version=feature_version)
+    repository = FakeRepository(state=prior, digests=digests)
+    service, source = _service(frame, repository)
+
+    with pytest.raises(GoldSyncCompatibilityError, match="semantic versions"):
+        service.sync()
+
+    assert repository.events == ["preflight", "lock", "read target"]
+    assert source.read_paths == []
+    assert repository.applied == []
+    assert repository.state == prior
+    assert repository.digests == digests
+
+
+@pytest.mark.parametrize(
+    ("schema_version", "feature_version"),
+    [
+        (GOLD_SCHEMA_VERSION - 1, GOLD_FEATURE_VERSION),
+        (GOLD_SCHEMA_VERSION, GOLD_FEATURE_VERSION - 1),
+        (GOLD_SCHEMA_VERSION - 1, GOLD_FEATURE_VERSION - 1),
+        (GOLD_SCHEMA_VERSION + 1, GOLD_FEATURE_VERSION),
+        (GOLD_SCHEMA_VERSION, GOLD_FEATURE_VERSION + 1),
+    ],
+)
+@pytest.mark.parametrize("has_prior_state", [False, True])
+def test_catalog_versions_must_match_current_gold_even_for_bootstrap(
+    schema_version: int, feature_version: int, has_prior_state: bool
+) -> None:
+    frame = _frame((0, 1))
+    record = replace(_record(frame), schema_version=schema_version, feature_version=feature_version)
+    _, digests = source_rows_and_digests(frame.select(list(POSTGRES_RAW_COLUMNS)))
+    prior = _state(frame, schema_version=schema_version, feature_version=feature_version)
+    repository = FakeRepository(
+        state=prior if has_prior_state else None, digests=digests if has_prior_state else ()
+    )
+    service, source = _service(frame, repository, record=record)
+
+    with pytest.raises(LookupError):
+        service.sync()
+
+    assert repository.events == []
+    assert source.validated_records == []
+    assert source.hash_paths == []
+    assert source.read_paths == []
+    assert repository.applied == []
+    assert repository.state == (prior if has_prior_state else None)
+
+
 def test_first_sync_inserts_complete_current_gold(caplog: pytest.LogCaptureFixture) -> None:
     frame = _frame((0, 1, 2))
     repository = FakeRepository()
@@ -422,17 +381,31 @@ def test_same_data_verifies_complete_consumer_and_digest_state_before_checkpoint
     assert "delta planned inserted=0 updated=0 deleted=0 unchanged=3" in caplog.text
 
 
-def test_tampered_consumer_digest_fails_before_state_advance() -> None:
+@pytest.mark.parametrize("data_sha256", ["a" * 64, "b" * 64])
+def test_tampered_consumer_digest_fails_before_state_advance(data_sha256: str) -> None:
     frame = _frame((0, 1, 2))
     _, digests = source_rows_and_digests(frame.select(list(POSTGRES_RAW_COLUMNS)))
     repository = FakeRepository(
-        state=_state(frame, data_sha256="b" * 64),
+        state=_state(frame, data_sha256=data_sha256),
         digests=digests,
         consumer_digests=(GoldRowDigest(_ts(0), "f" * 64), *digests[1:]),
     )
     service, _ = _service(frame, repository, sha256="b" * 64)
 
     with pytest.raises(GoldSyncVerificationError, match="consumer rows"):
+        service.sync()
+
+    assert repository.applied == []
+
+
+def test_matching_tampered_consumer_and_index_digests_fail_on_same_data() -> None:
+    frame = _frame((0, 1, 2))
+    _, digests = source_rows_and_digests(frame.select(list(POSTGRES_RAW_COLUMNS)))
+    tampered = (GoldRowDigest(_ts(0), "f" * 64), *digests[1:])
+    repository = FakeRepository(state=_state(frame, data_sha256="b" * 64), digests=tampered)
+    service, _ = _service(frame, repository, sha256="b" * 64)
+
+    with pytest.raises(GoldSyncVerificationError, match="digest index"):
         service.sync()
 
     assert repository.applied == []

@@ -6,7 +6,7 @@ import subprocess
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import polars as pl
 import pytest
@@ -16,6 +16,7 @@ from application.gold_frame import GOLD_COLUMNS, GOLD_SOURCE_SERIES, SilverInput
 from application.gold_publication import GoldPublisher
 from application.gold_sidecars import GoldSidecarBuilder
 from application.paths import LakePaths
+from application.postgres_sync_service import GoldPostgresDeltaSync, GoldSyncSourceError
 from ingestion.gold_build_store import GoldBuildStore
 from ingestion.gold_catalog_repository import GoldCatalogRepository
 from ingestion.gold_materialized_views import GoldMaterializedViewWriter
@@ -23,6 +24,7 @@ from ingestion.gold_mirror import RsyncGoldMirror
 from ingestion.gold_publication_adapters import GoldBundleAdapter
 from ingestion.gold_retention_store import GoldBundleSweeper
 from ingestion.gold_sidecar_store import GoldSidecarStore
+from ingestion.gold_sync_source import FilesystemGoldFrameSource
 
 START = datetime(2026, 8, 19, 2, tzinfo=UTC)
 GIT_SHA = "d" * 40
@@ -130,6 +132,46 @@ def test_first_and_subsequent_publication_materialize_exact_catalog_current_and_
     assert (
         paths.gold_profile().read_bytes() == paths.gold_build_profile(second.build_id).read_bytes()
     )
+
+
+@pytest.mark.integration
+def test_version_two_current_is_replaced_by_publication_before_sync(tmp_path: Path) -> None:
+    paths, catalog, store, _, _, _, publisher = _stack(
+        tmp_path, build_times=[START, START + timedelta(seconds=1)]
+    )
+    old = publisher.publish(_frame(), inputs=_inputs())
+    old_path = paths.gold_build_manifest(old.build_id)
+    old_payload = json.loads(old_path.read_bytes())
+    old_payload["manifest_version"] = 2
+    old_payload["feature_set_hash"] = "0" * 64
+    old_path.write_text(json.dumps(old_payload), encoding="utf-8")
+    old_bytes = old_path.read_bytes()
+
+    repository = MagicMock()
+    transaction = MagicMock()
+    transaction.read_state.return_value = None
+    transaction.read_digests.return_value = ()
+    transaction.read_consumer_digests.return_value = ()
+    repository.run_locked.side_effect = lambda operation: operation(transaction)
+    sync = GoldPostgresDeltaSync(
+        catalog, FilesystemGoldFrameSource(paths, store), repository, clock=lambda: START
+    )
+    with pytest.raises(GoldSyncSourceError, match="bundle integrity") as exc:
+        sync.sync()
+    assert isinstance(exc.value.__cause__, ValueError)
+    assert "unsupported Gold build manifest version" in str(exc.value.__cause__)
+    repository.preflight_schema.assert_not_called()
+    repository.run_locked.assert_not_called()
+
+    new = publisher.publish(_frame(offset=10.0), inputs=_inputs())
+    assert old_path.read_bytes() == old_bytes
+    assert next(record for record in catalog.read() if record.current).build_id == new.build_id
+    assert json.loads(paths.gold_build_manifest(new.build_id).read_bytes())["manifest_version"] == 3
+    result = sync.sync()
+    assert result.source_build_id == new.build_id
+    assert result.inserted == 2
+    repository.preflight_schema.assert_called_once()
+    transaction.apply_delta.assert_called_once()
 
 
 @pytest.mark.integration
