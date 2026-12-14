@@ -12,11 +12,11 @@ Last reviewed: 2026-11-26
 ### PR-244: Retire PostgreSQL transformation view
 
 PR name: `remove-postgres-feature-view`
-Status: In Progress
+Status: Open
 Updated: 2026-12-14
 Git branch: `pr-244/remove-postgres-feature-view`
-PR: not opened
-Git status: active-dirty
+PR: [#244](https://github.com/SergejSchweizer/macro-loader/pull/244) (open)
+Git status: pushed-local-checks-passed
 Agent lane: PostgreSQL raw-only sync and conformance
 Commit: `refactor(pr-244): retire postgres transformation view`
 Design patterns: Repository; transactional schema migration; current-schema baseline.
