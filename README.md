@@ -771,7 +771,7 @@ FRED-backed source commands require `FRED_API_KEY`. Gold-capable commands (`gold
 
 ```text
 PGHOST=10.10.1.3
-PGPORT=54321
+PGPORT=5432
 PGUSER=macro_reader
 PGDATABASE=macro_loader
 PGPASSWORD=<reader secret>

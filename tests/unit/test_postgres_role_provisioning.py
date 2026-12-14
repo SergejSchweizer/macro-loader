@@ -26,7 +26,7 @@ from scripts.provision_postgres_role import (
 def _env() -> dict[str, str]:
     return {
         "MARKET_MACRO_POSTGRES_HOST": "10.10.1.3",
-        "MARKET_MACRO_POSTGRES_PORT": "54321",
+        "MARKET_MACRO_POSTGRES_PORT": "5432",
         "MARKET_MACRO_POSTGRES_DATABASE": "macro_loader",
         "MARKET_MACRO_POSTGRES_ADMIN_USER": "postgres",
         "MARKET_MACRO_POSTGRES_ADMIN_PASSWORD": "admin-secret",
@@ -46,7 +46,7 @@ def test_exact_endpoint_and_repository_role() -> None:
     assert "admin-secret" not in repr(config)
     command = psql_command(config)
     assert command[command.index("--host") + 1] == "10.10.1.3"
-    assert command[command.index("--port") + 1] == "54321"
+    assert command[command.index("--port") + 1] == "5432"
 
 
 def test_sql_is_least_privilege_and_schema_scoped() -> None:
@@ -139,7 +139,7 @@ def test_wrong_endpoint_and_missing_secrets_fail() -> None:
     try:
         ProvisioningConfig.from_env(env)
     except ValueError as exc:
-        assert "10.10.1.3:54321" in str(exc)
+        assert "10.10.1.3:5432" in str(exc)
     else:
         raise AssertionError("wrong endpoint must fail")
 

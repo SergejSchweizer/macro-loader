@@ -9,14 +9,37 @@ Last reviewed: 2026-11-26
 
 ## GOALS.md Implementation Wave
 
+### PR-243: Change PostgreSQL port to 5432
+
+PR name: `postgres-port-5432`
+Status: In Progress
+Updated: 2026-12-14
+Git branch: `pr-243/postgres-port-5432`
+PR: not opened
+Git status: active-dirty
+Agent lane: PostgreSQL runtime and administration port migration
+Commit: `fix(pr-243): use postgres port 5432`
+Design patterns: Architectural baseline only.
+Depends on: PR-242 (merged to `origin/main`)
+
+Description:
+- Change runtime sync, read-only verification, admin provisioning, configuration and documentation to port 5432.
+- Update local tests and the deployed protected cron configuration.
+
+Acceptance:
+- Runtime and admin configuration accept 5432 and reject the retired port.
+- Local quality gate passes and the deployed endpoint is checked read-only.
+- The daily cron configuration exports the new port without disclosing secrets.
+
 ### PR-242: Retire Sunday Gold Copy Cron
 
 PR name: `retire-sunday-gold-copy-cron`
-Status: Open
+Status: Merged
 Updated: 2026-11-26
 Git branch: `pr-242/retire-sunday-gold-copy-cron`
-PR: [#242](https://github.com/SergejSchweizer/macro-loader/pull/242) (open)
-Git status: pushed-local-checks-passed
+PR: [#242](https://github.com/SergejSchweizer/macro-loader/pull/242) (merged)
+Merge commit: `e636c01`
+Git status: merged
 Agent lane: remove the standalone Sunday Gold-copy cron job and restore daily scheduling
 Commit: `chore(pr-242): retire Sunday Gold copy cron`
 Design patterns: Architectural baseline only.

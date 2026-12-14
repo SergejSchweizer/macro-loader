@@ -25,7 +25,7 @@ def _config(
         "  ssl_cert_file: /cert\n"
         "  gold_mirror_root: /mirror\n"
         "  postgres_host: 10.10.1.3\n"
-        '  postgres_port: "54321"\n'
+        '  postgres_port: "5432"\n'
         f"  postgres_user: {user}\n"
         "  postgres_database: macro_loader\n"
         "secrets:\n"
@@ -54,7 +54,7 @@ def test_export_cron_config_quotes_required_runtime_and_postgres_values(tmp_path
     assert values["FRED_API_KEY"] == "secret key"
     assert values["PROJECT_ROOT"] == "/project path"
     assert values["PGHOST"] == "10.10.1.3"
-    assert values["PGPORT"] == "54321"
+    assert values["PGPORT"] == "5432"
     assert values["PGUSER"] == "macro_reader"
     assert values["PGDATABASE"] == "macro_loader"
     assert values["PGPASSWORD"] == "reader secret"
@@ -71,6 +71,10 @@ def test_export_rejects_wrong_postgres_endpoint_or_user(tmp_path: Path) -> None:
     config = tmp_path / "config.yaml"
     config.write_text(_config().replace("10.10.1.3", "localhost"), encoding="utf-8")
     with pytest.raises(ValueError, match="postgres_host"):
+        export(config)
+
+    config.write_text(_config().replace('postgres_port: "5432"', 'postgres_port: "54321"'))
+    with pytest.raises(ValueError, match="postgres_port"):
         export(config)
 
     config.write_text(_config(user="postgres"), encoding="utf-8")

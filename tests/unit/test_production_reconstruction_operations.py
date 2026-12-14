@@ -58,8 +58,8 @@ class Pipeline:
 
 
 def _configurations() -> tuple[PostgresSyncConfig, PostgresAdminConfig]:
-    runtime = PostgresSyncConfig("10.10.1.3", 54321, "macro_writer", "db", "runtime")
-    admin = PostgresAdminConfig("10.10.1.3", 54321, "admin", "db", "admin")
+    runtime = PostgresSyncConfig("10.10.1.3", 5432, "macro_writer", "db", "runtime")
+    admin = PostgresAdminConfig("10.10.1.3", 5432, "admin", "db", "admin")
     return runtime, admin
 
 
@@ -93,7 +93,7 @@ def test_locks_and_endpoint_preflight_require_exact_production_server(
 
     operations.disable_scheduling()
     operations.acquire_locks()
-    connection.cursor_value.row = ("10.10.1.3", 54321)
+    connection.cursor_value.row = ("10.10.1.3", 5432)
     operations.preflight_endpoint()
 
     assert (operations.project_root / ".maintenance/macro-loader-reconstruction").is_file()
@@ -104,7 +104,7 @@ def test_locks_and_endpoint_preflight_require_exact_production_server(
 
 def test_endpoint_preflight_accepts_a_held_lock_through_port_mapping(tmp_path: Path) -> None:
     operations = _operations(tmp_path)
-    operations._maintenance_connection = Connection(("127.0.0.1", 54321))  # type: ignore[assignment]
+    operations._maintenance_connection = Connection(("127.0.0.1", 5432))  # type: ignore[assignment]
 
     operations.preflight_endpoint()
 
