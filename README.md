@@ -116,8 +116,8 @@ above. `macro_writer` is the owner of the `macro_loader` database, loader schema
 objects; `macro_reader` is the read-only application role. No production cron was started for
 the migration-38 deployment or this read-only verification.
 This operator guide does not provide Fed-specific command or scheduling instructions.
-Historical Fed acceptance artifacts and backlog entries are retained for audit. The
-independent FRED provider remains active for its registered macro series.
+Historical delivery notes are retained in the backlog. The independent FRED provider
+remains active for its registered macro series.
 
 The current Gold semantic contract is schema version **11** and feature version **6**;
 the authoritative definitions are `application.gold_frame.GOLD_SCHEMA_VERSION` and
@@ -125,11 +125,10 @@ the authoritative definitions are `application.gold_frame.GOLD_SCHEMA_VERSION` a
 serving store to one `macro_loader.macro_raw_<feature>` table per registered source.
 The previous wide `macro_loader.macro_raw` is used only as the migration's historical
 backfill input, then dropped; runtime synchronization never writes to or recreates it.
-PR-244 retires the PostgreSQL transformation view and its derived transformations.
-Migration 39 removes `macro_loader.macro_features` and its refresh functions while
-preserving the raw tables and canonical Gold. Applying it requires the separately authorized
-admin migration; this repository change alone does not establish production deployment.
-Runtime sync updates raw tables and sync state without refreshing a transformation view.
+PR-244 retired the PostgreSQL transformation view and its derived transformations.
+Production schema 39 was deployed on 2026-12-14, preserving the raw tables and canonical
+Gold. The subsequent PostgreSQL sync and read-only verification passed. Runtime sync updates
+raw tables and sync state without refreshing a transformation view.
 
 Gold columns are ordered as `timestamp_m1`, every registered `<series>_level` in
 registry order, then native OHLC fields in OHLC-series registry order and field order
@@ -447,14 +446,8 @@ retired formula metadata. PostgreSQL sync and `postgres-verify` reject those bun
 when they are catalog current and have schema version 11 / feature version 6. The immutable
 old manifest must not be edited or relabeled.
 
-For cutover, publish a new bundle from the existing Silver lake with `gold-build` using the
-new code and a configured `MARKET_MACRO_GIT_COMMIT`. This promotes a version-3 bundle without
-source ingestion; the old current bundle must still be physically complete with a valid PNG
-for publication's root-view reconciliation. After any separately authorized migration 39 has
-been applied and the PostgreSQL schema preflight succeeds, run `gold-sync-postgres` and then
-`postgres-verify`. Migration 39 is a separate admin operation and is not applied by building,
-syncing, or merging code. Until a version-3 build is current, sync and verification fail; a
-failure after publication does not undo the Gold catalog promotion, and sync can be retried.
+Production publishes version-3 bundles. A publication failure does not invalidate the
+previously current build, and a database-only sync failure can be retried independently.
 
 ## Authoritative Gold Catalog
 
@@ -525,10 +518,10 @@ microsecond-precision UTC. Exact provider identifiers, persisted/source-history 
 shape, and feature meaning are catalogued in the [raw-feature table catalogue](#postgresql-raw-feature-table-catalogue).
 Sync state and row digests stay in the separate `macro_loader_sync` schema.
 
-Migration 39 retires the former `macro_loader.macro_features` transformation
-materialized view and its refresh functions. It preserves the raw-series tables and Gold;
-it takes effect on an existing installation only when the explicit admin migration is
-authorized and applied. Runtime sync performs no PostgreSQL transformation refresh, and
+Production schema 39 retired the former `macro_loader.macro_features` transformation
+materialized view and its refresh functions while preserving the raw-series tables and Gold.
+The current code creates or validates schema 39; it does not upgrade earlier schemas.
+Runtime sync performs no PostgreSQL transformation refresh, and
 conformance checks cover the raw-only serving contract. Gold's catalog and its root JSON/PNG
 materialized views remain independent of this retirement.
 
@@ -770,20 +763,8 @@ not run the synchronization mutation path and does not create durable probe rows
 
 Schema migration is an explicit, separately authorized `postgres-migrate` operation. It requires the protected admin-only environment variables `MARKET_MACRO_POSTGRES_ADMIN_HOST`, `MARKET_MACRO_POSTGRES_ADMIN_PORT`, `MARKET_MACRO_POSTGRES_ADMIN_USER`, `MARKET_MACRO_POSTGRES_ADMIN_DATABASE`, and `MARKET_MACRO_POSTGRES_ADMIN_PASSWORD`. The admin user and password are distinct from the runtime role/credential and are never exported by the normal cron configuration.
 
-For the PR-244 cutover, coordinate with the daily runner so no sync is in progress, then:
-
-1. Apply `postgres-migrate` with the protected administrator credentials. Migration 39
-   removes the old transformation view while preserving the raw tables and sync state.
-2. Publish a new Gold bundle with `gold-build` using the configured runtime environment,
-   or use `run-daily` to update sources and publish a new bundle.
-   Previously published bundles use the former feature-set hash and cannot be synced or
-   verified by the new code; they are not modified in place.
-3. Synchronize the newly published bundle with `gold-sync-postgres`, then run
-   `postgres-verify` with the reader credentials. The daily wrapper runs `run-daily` and
-   the PostgreSQL sync in that order after the schema migration.
-
-The new runtime fails closed until migration 39 is applied. If publication fails, fix the
-publication failure and retry it before attempting a PostgreSQL-only sync or verification.
+`postgres-migrate` creates a fresh current schema or validates an existing schema 39. Older
+or newer schema versions fail closed; no automatic upgrade path is provided.
 
 The explicit role-provisioning utility logs its lifecycle to `.logs/macro-loader-debug.log`.
 It records only fixed stage names, schema/table counts, and exception classes; credentials,

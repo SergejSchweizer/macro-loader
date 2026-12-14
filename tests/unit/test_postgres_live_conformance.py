@@ -305,7 +305,13 @@ def test_live_inspector_closes_every_connection_when_role_check_fails() -> None:
 
 @pytest.mark.parametrize(
     "cutover",
-    [(False, False, False), (None, False, False), (True, True, False), (True, False, True), None],
+    [
+        pytest.param((False, False, False), id="wrong-version"),
+        pytest.param((None, False, False), id="empty-ledger"),
+        pytest.param((True, True, False), id="view-or-materialized-view"),
+        pytest.param((True, False, True), id="function"),
+        pytest.param(None, id="missing-result"),
+    ],
 )
 def test_independent_inspector_rejects_incomplete_cutover(
     cutover: tuple[object, ...] | None,
