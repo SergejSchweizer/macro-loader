@@ -5,18 +5,47 @@ contracts, and compact historical context for `macro-loader`.
 
 The repository loads reusable daily market-state inputs from open/public sources, preserves source history, performs strict incremental updates during normal execution, and publishes deterministic immutable Gold feature snapshots through a Bronze -> Silver -> Gold architecture.
 
-Last reviewed: 2026-11-26
+Last reviewed: 2026-12-14
 
 ## GOALS.md Implementation Wave
+
+### PR-245: Retire completed schema upgrade
+
+PR name: `retire-completed-schema-upgrade`
+Status: In Progress
+Updated: 2026-12-14
+Git branch: `pr-245/retire-completed-schema-upgrade`
+PR: [#245](https://github.com/SergejSchweizer/macro-loader/pull/245)
+Git status: pushed-local-checks-passed
+Agent lane: current PostgreSQL schema contract and retired artifacts
+Commit: `refactor(pr-245): retire completed schema upgrade`
+Design patterns: Repository; fail-closed current-schema validation.
+Depends on: PR-244 (merged to `origin/main`; production migration 39 deployed 2026-12-14)
+
+Description:
+- Remove the completed version-38 upgrade and retired-object-specific runtime code.
+- Enforce a raw-only PostgreSQL schema without views or loader functions, and accept only the current schema version.
+- Remove the retired Fed-policy acceptance artifact and update current operator documentation.
+
+Acceptance:
+- Fresh schema creation and repeated validation of schema 39 work; older and newer schema versions fail closed without modifying data.
+- Runtime sync and conformance reject unexpected loader views or functions.
+- Raw tables, source history, and catalog integrity remain intact; local quality-gate and disposable PostgreSQL integration tests pass.
+
+Verification (2026-12-14): `make quality-gate` passed locally with 567 unit and
+70 integration tests and 91.41% line coverage. Production `postgres-verify` passed all
+nine checks after schema 39 deployment and historical ledger cleanup; 16,839 consumer
+and digest rows remain. The daily wrapper completed successfully with an unchanged replay.
 
 ### PR-244: Retire PostgreSQL transformation view
 
 PR name: `remove-postgres-feature-view`
-Status: Open
+Status: Merged
 Updated: 2026-12-14
 Git branch: `pr-244/remove-postgres-feature-view`
-PR: [#244](https://github.com/SergejSchweizer/macro-loader/pull/244) (open)
-Git status: pushed-local-checks-passed
+PR: [#244](https://github.com/SergejSchweizer/macro-loader/pull/244) (merged)
+Merge commit: `66f1825`
+Git status: merged
 Agent lane: PostgreSQL raw-only sync and conformance
 Commit: `refactor(pr-244): retire postgres transformation view`
 Design patterns: Repository; transactional schema migration; current-schema baseline.
@@ -2298,14 +2327,11 @@ Acceptance:
 
 ## Current repository and production status
 
-PR-192 through PR-240 are merged to `origin/main`. Production migration 38 is deployed; its
-independent raw-derived value comparison is recorded under PR-228. Following the macro role
-ownership update, the read-only `postgres-verify` passed all ten checks on 2026-10-30 and
-reported 12,192,436 feature rows, 16,807 consumer and digest rows, 28 schema tables, and two
-temporal probes. This later conformance run does not replace the independent numerical
-comparison evidence. No daily cron was started for the migration-38 deployment. Historical
-Fed-policy acceptance artifacts remain audit records; the independent FRED provider remains
-active for its ordinary macro series.
+PR-244 is merged to `origin/main`; production schema 39 was deployed on 2026-12-14.
+The retired transformation view and its functions are absent. After synchronization,
+read-only `postgres-verify` passed with 16,839 consumer and digest rows and 28 schema
+tables. The subsequent daily cron run completed successfully without a transformation
+view. The independent FRED provider remains active for its ordinary macro series.
 
 The active serving lineage is:
 
@@ -2313,19 +2339,14 @@ The active serving lineage is:
 canonical market and macro source levels
         -> canonical Gold/source serving contract
         -> macro_loader.macro_raw_<feature> tables
-        -> macro_loader.macro_features
 ```
 
-The PostgreSQL serving relations expose the complete available feature-table history
-through the latest completed EOD source date. The retired wide `macro_raw` relation is
-used only as a one-time migration source and is absent after PR-181. Values may remain NULL only where
-point-in-time source support is genuinely unavailable or a transformation has not
-completed its causal warm-up; every such gap must be measured and explained by QA rather
-than filled, interpolated, carried, or synthesized.
+The PostgreSQL raw tables expose the available source history through the latest completed
+source date. Missing source observations are not filled, interpolated, carried, or synthesized.
 
-## Transformation scope (summary)
+## Historical transformation scope (retired)
 
-This wave adopts the calculation semantics from the current
+The former PostgreSQL view adopted calculation semantics from the
 [`xetra-loader` feature catalog](https://github.com/SergejSchweizer/xetra-loader/blob/main/src/xetra_loader/features/catalog.py)
 and its PostgreSQL view implementation. The source-specific `adjusted_close` concept is
 mapped to each eligible positive `macro_raw` level series; no synthetic adjusted-close

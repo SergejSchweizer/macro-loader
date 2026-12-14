@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
@@ -402,46 +403,30 @@ def test_fresh_migration_bootstraps_raw_schema_and_records_current_version() -> 
     assert ("rollback", None, None) not in connection.events
 
 
-def test_version_38_upgrade_removes_only_transformations_and_records_version_39() -> None:
-    connection = FakeConnection(
-        ledger="macro_loader_sync.schema_migrations", versions=tuple(range(1, 39))
-    )
-    PostgresGoldSchemaMigrator(_admin_config(), connection_factory=Factory(connection)).migrate()
-
-    queries = _execute_queries(connection)
-    mutations = [
-        query
-        for query in queries
-        if query.startswith(("DROP", "ALTER", "DELETE", "UPDATE", "TRUNCATE", "INSERT"))
-    ]
-    assert mutations == [
-        "DROP FUNCTION IF EXISTS macro_loader.refresh_macro_features_explicit()",
-        "DROP FUNCTION IF EXISTS macro_loader.refresh_macro_feature_values()",
-        "DROP MATERIALIZED VIEW IF EXISTS macro_loader.macro_features",
-        'INSERT INTO "macro_loader_sync"."schema_migrations" (version, applied_at_utc) '
-        "VALUES (%s, CURRENT_TIMESTAMP)",
-    ]
-    assert any(params == (39,) for kind, _, params in connection.events if kind == "execute")
-    assert queries.index(module._OWNED_TABLES_SQL) < queries.index(mutations[0])
-    assert queries.count(module._OWNED_TABLES_SQL) == 2
-    assert ("commit", None, None) in connection.events
-
-
-@pytest.mark.parametrize("versions", [(39,), tuple(range(1, 40))])
-def test_current_migration_is_idempotent(versions: tuple[int, ...]) -> None:
-    connection = FakeConnection(ledger="macro_loader_sync.schema_migrations", versions=versions)
+def test_current_migration_is_idempotent() -> None:
+    connection = FakeConnection(ledger="macro_loader_sync.schema_migrations", versions=(39,))
     PostgresGoldSchemaMigrator(_admin_config(), connection_factory=Factory(connection)).migrate()
     queries = _execute_queries(connection)
     assert not any(
         query.startswith(("CREATE", "DROP", "ALTER", "DELETE", "UPDATE", "TRUNCATE", "INSERT"))
         for query in queries
     )
+    assert module._OWNED_TABLES_SQL in queries
+    assert module._CURRENT_CUTOVER_SQL in queries
     assert ("commit", None, None) in connection.events
 
 
 @pytest.mark.parametrize(
     ("versions", "object_count"),
-    [((), 1), ((38,), 0), (tuple(range(1, 38)), 0), ((40,), 0)],
+    [
+        ((), 1),
+        ((38,), 0),
+        (tuple(range(1, 39)), 0),
+        ((2, 39), 0),
+        (tuple(range(1, 40)), 0),
+        ((40,), 0),
+        ((39, 40), 0),
+    ],
 )
 def test_migration_rejects_unversioned_objects_and_incompatible_ledgers(
     versions: tuple[int, ...], object_count: int
@@ -463,12 +448,24 @@ def test_migration_rejects_unversioned_objects_and_incompatible_ledgers(
     assert ("commit", None, None) not in connection.events
 
 
-def test_upgrade_rejects_raw_schema_drift_before_removing_objects(
+def test_migration_rejects_empty_existing_ledger_without_mutation() -> None:
+    connection = FakeConnection(ledger="macro_loader_sync.schema_migrations")
+    with pytest.raises(PostgresGoldRepositoryError, match="schema migration"):
+        PostgresGoldSchemaMigrator(
+            _admin_config(), connection_factory=Factory(connection)
+        ).migrate()
+    assert not any(
+        query.startswith(("CREATE", "DROP", "ALTER", "DELETE", "UPDATE", "TRUNCATE", "INSERT"))
+        for query in _execute_queries(connection)
+    )
+    assert ("rollback", None, None) in connection.events
+    assert ("commit", None, None) not in connection.events
+
+
+def test_current_migration_rejects_raw_schema_drift_without_mutation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    connection = FakeConnection(
-        ledger="macro_loader_sync.schema_migrations", versions=tuple(range(1, 39))
-    )
+    connection = FakeConnection(ledger="macro_loader_sync.schema_migrations", versions=(39,))
 
     def reject_schema(cursor: object) -> None:
         raise ValueError("raw schema drift")
@@ -479,19 +476,15 @@ def test_upgrade_rejects_raw_schema_drift_before_removing_objects(
             _admin_config(), connection_factory=Factory(connection)
         ).migrate()
     assert not any(
-        query.startswith(("DROP", "ALTER", "DELETE", "UPDATE", "TRUNCATE", "INSERT"))
+        query.startswith(("CREATE", "DROP", "ALTER", "DELETE", "UPDATE", "TRUNCATE", "INSERT"))
         for query in _execute_queries(connection)
     )
     assert ("rollback", None, None) in connection.events
     assert ("commit", None, None) not in connection.events
 
 
-def test_upgrade_failure_rolls_back_without_recording_version() -> None:
-    connection = FakeConnection(
-        ledger="macro_loader_sync.schema_migrations",
-        versions=tuple(range(1, 39)),
-        fail_on="DROP MATERIALIZED VIEW",
-    )
+def test_fresh_migration_failure_rolls_back_without_recording_version() -> None:
+    connection = FakeConnection(fail_on='CREATE TABLE "macro_loader"."macro_raw_')
     with pytest.raises(PostgresGoldRepositoryError, match="schema migration") as error:
         PostgresGoldSchemaMigrator(
             _admin_config(), connection_factory=Factory(connection)
@@ -1041,8 +1034,31 @@ def test_unsupported_dataset_and_missing_digest_fail_before_mutation() -> None:
         )
 
 
+def test_cutover_guard_checks_all_views_and_functions_in_loader_schema() -> None:
+    connection = FakeConnection()
+    module._assert_current_cutover(connection.cursor())
+
+    query = module._CURRENT_CUTOVER_SQL.lower()
+    assert "pg_class" in query
+    assert "relkind" in query
+    assert "'v'" in query and "'m'" in query
+    assert "pg_proc" in query
+    assert not re.search(r"\b(?:relname|proname)\b", query)
+    assert connection.events[-1] == (
+        "execute",
+        module._CURRENT_CUTOVER_SQL,
+        (39, "macro_loader", "macro_loader_sync", "macro_loader", "macro_loader_sync"),
+    )
+
+
 @pytest.mark.parametrize(
-    "cutover", [(False, False, False), (True, True, False), (True, False, True), None]
+    "cutover",
+    [
+        pytest.param((False, False, False), id="wrong-version"),
+        pytest.param((True, True, False), id="view-or-materialized-view"),
+        pytest.param((True, False, True), id="function"),
+        pytest.param(None, id="missing-result"),
+    ],
 )
 @pytest.mark.parametrize("path", ["preflight", "locked", "delta"])
 def test_runtime_cutover_guard_fails_closed_before_mutation(

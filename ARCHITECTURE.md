@@ -40,17 +40,14 @@ probes. It also confirmed macro-loader role/schema conformance after `macro_writ
 the database, schema, and serving-object owner; this later historical check is not an
 independent formula oracle and does not replace the migration-38 numerical evidence above.
 This document contains no Fed-specific operator commands or scheduling instructions.
-Historical Fed acceptance evidence is retained, and the independent FRED provider remains
-active for its ordinary registered macro series.
+The independent FRED provider remains active for its ordinary registered macro series.
 
-PR-244 defines a raw-only PostgreSQL serving contract. Migration 39 removes
-`macro_loader.macro_features` and its refresh functions while preserving all 25
-`macro_raw_<feature>` tables, sync state, and canonical Gold. It applies to an existing
-installation only when the separately authorized admin migration is run; no production
-deployment is implied by this contract. Normal sync updates raw tables and state without
-refreshing a transformation view. Provisioning and conformance operate without that view
-or derived PostgreSQL transformations. New installations use the current schema baseline;
-earlier migration implementations are no longer retained in runtime code.
+PR-244 defines a raw-only PostgreSQL serving contract. Production schema 39 was deployed on
+2026-12-14, removing the former transformation view and refresh functions while preserving
+all 25 `macro_raw_<feature>` tables, sync state, and canonical Gold. Sync and read-only
+verification passed afterward. Provisioning and conformance operate without transformation
+views or functions. New installations use the current schema baseline; older and newer
+schema versions fail closed without an automatic upgrade path.
 
 The executable Gold contract is currently schema version **11** and feature version
 **6** (`application.gold_frame`). Migration 31 created one raw table for each registered
@@ -658,8 +655,8 @@ the raw contract.
 
 PR-168's merged runtime and serving contract removes Fed-policy acquisition,
 calculations, stores, commands, and serving columns. This merge does not assert production
-schema or host-crontab state. Historical source and acceptance artifacts are retained as
-audit records. No Fed-specific operator commands or schedule are documented here. The
+schema or host-crontab state. Historical delivery notes are recorded in the backlog.
+No Fed-specific operator commands or schedule are documented here. The
 separate FRED provider and its registered macro series remain active.
 
 ### PostgreSQL Serving Availability Contract (introduced in PR-167)

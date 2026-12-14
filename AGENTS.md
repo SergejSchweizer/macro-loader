@@ -75,10 +75,9 @@ GitHub Actions must remain disabled and unused; run quality checks locally only.
 cron or execute guarded production operations without their required authorization.
 
 PR-244 replaces the retired PostgreSQL transformation view with the current raw-only schema
-baseline and a one-time migration 39. The migration is not automatically deployed by a code
-merge. Existing Gold bundles created under the earlier feature-set hash contract must be
-replaced by a newly published bundle before sync. No historical schema-upgrade implementations
-or old-role conversion paths are retained in the current code.
+baseline. Production schema 39 was deployed on 2026-12-14; a new Gold bundle, PostgreSQL sync,
+and read-only verification succeeded. Current code supports fresh or current schema only;
+historical schema upgrades and old-role conversions are not retained.
 
 ## Source of truth
 

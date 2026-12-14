@@ -65,7 +65,7 @@ def postgres_dsn() -> str:
         or "service" in target
         or os.environ.get("PGSERVICE")
         or not target.get("port", "").isdecimal()
-        or int(target["port"]) == 5432
+        or int(target["port"]) in {5432, 55582}
     ):
         pytest.fail(
             "real-PostgreSQL integration tests require the disposable local "
@@ -285,7 +285,7 @@ def test_real_postgres_independent_conformance_verifier_passes(
 
 
 @pytest.mark.integration
-def test_retire_feature_view_preserves_raw_rows_and_is_idempotent(
+def test_real_postgres_v38_rejected_and_v39_replay_preserves_data(
     repository: PostgresGoldSyncRepository, migrator: PostgresGoldSchemaMigrator, postgres_dsn: str
 ) -> None:
     migrator.migrate()
@@ -303,34 +303,32 @@ def test_retire_feature_view_preserves_raw_rows_and_is_idempotent(
         ),
     )
     timestamp = _timestamp(20)
-    assert _sync_service(repository, timestamp).sync().inserted == 1
+    service = _sync_service(repository, timestamp)
+    assert service.sync().inserted == 1
     previous_state = repository.read_state(POSTGRES_DATASET_ID)
     previous_digests = repository.read_digests(POSTGRES_DATASET_ID)
     with psycopg.connect(postgres_dsn) as connection:
-        connection.execute(
-            "CREATE MATERIALIZED VIEW macro_loader.macro_features AS "
-            "SELECT timestamp_m1, close FROM macro_loader.macro_raw_vix"
-        )
-        connection.execute(
-            "CREATE FUNCTION macro_loader.refresh_macro_features_explicit() RETURNS void "
-            "LANGUAGE sql AS 'REFRESH MATERIALIZED VIEW macro_loader.macro_features'"
-        )
-        connection.execute(
-            "CREATE FUNCTION macro_loader.refresh_macro_feature_values() RETURNS void "
-            "LANGUAGE sql AS 'SELECT macro_loader.refresh_macro_features_explicit()'"
-        )
+        raw_rows = {
+            table: connection.execute(
+                f'SELECT * FROM macro_loader."{table}" ORDER BY timestamp_m1'
+            ).fetchall()
+            for table in POSTGRES_RAW_TABLES
+        }
+        assert all(len(rows) == 1 for rows in raw_rows.values())
+        applied_at = connection.execute(
+            "SELECT applied_at_utc FROM macro_loader_sync.schema_migrations WHERE version = 39"
+        ).fetchone()
+        assert applied_at is not None
+        connection.execute("DELETE FROM macro_loader_sync.schema_migrations")
         connection.execute(
             "INSERT INTO macro_loader_sync.schema_migrations (version, applied_at_utc) "
-            "SELECT version, CURRENT_TIMESTAMP FROM generate_series(1, 38) AS version "
-            "ON CONFLICT (version) DO NOTHING"
+            "SELECT version, CURRENT_TIMESTAMP FROM generate_series(1, 38) AS version"
         )
-        connection.execute("DELETE FROM macro_loader_sync.schema_migrations WHERE version = 39")
-        connection.execute(
-            "CREATE VIEW macro_loader.block_retirement AS SELECT * FROM macro_loader.macro_features"
-        )
+        old_ledger = connection.execute(
+            "SELECT * FROM macro_loader_sync.schema_migrations ORDER BY version"
+        ).fetchall()
 
-    # A v38 database must reject both the preflight and direct locked mutation, even
-    # if callers bypass preflight. The independent inspector must reject it too.
+    # Every entry point must reject the old ledger before making changes.
     with pytest.raises(postgres_module.PostgresGoldRepositoryError, match="schema preflight"):
         repository.preflight_schema()
     with pytest.raises(postgres_module.PostgresGoldRepositoryError, match="locked transaction"):
@@ -345,48 +343,48 @@ def test_retire_feature_view_preserves_raw_rows_and_is_idempotent(
         )
     with pytest.raises(postgres_module.PostgresGoldRepositoryError, match="live conformance"):
         inspector.inspect()
+    with pytest.raises(postgres_module.PostgresGoldRepositoryError, match="schema migration"):
+        migrator.migrate()
+
     assert repository.read_state(POSTGRES_DATASET_ID) == previous_state
     assert repository.read_digests(POSTGRES_DATASET_ID) == previous_digests
     with psycopg.connect(postgres_dsn) as connection:
-        assert connection.execute(
-            "SELECT close FROM macro_loader.macro_raw_vix WHERE timestamp_m1 = %s", (timestamp,)
-        ).fetchone() == (1.0,)
-
-    with pytest.raises(postgres_module.PostgresGoldRepositoryError):
-        migrator.migrate()
-    with psycopg.connect(postgres_dsn) as connection:
-        assert connection.execute(
-            "SELECT count(*) FROM macro_loader_sync.schema_migrations WHERE version = 39"
-        ).fetchone() == (0,)
-        assert connection.execute(
-            "SELECT count(*) FROM macro_loader.macro_features"
-        ).fetchone() == (1,)
-        assert connection.execute(
-            "SELECT to_regprocedure('macro_loader.refresh_macro_features_explicit()') IS NOT NULL"
-        ).fetchone() == (True,)
-        connection.execute("DROP VIEW macro_loader.block_retirement")
+        assert (
+            connection.execute(
+                "SELECT * FROM macro_loader_sync.schema_migrations ORDER BY version"
+            ).fetchall()
+            == old_ledger
+        )
+        for table, rows in raw_rows.items():
+            assert (
+                connection.execute(
+                    f'SELECT * FROM macro_loader."{table}" ORDER BY timestamp_m1'
+                ).fetchall()
+                == rows
+            )
+        connection.execute("DELETE FROM macro_loader_sync.schema_migrations")
+        connection.execute(
+            "INSERT INTO macro_loader_sync.schema_migrations VALUES (39, %s)", applied_at
+        )
 
     migrator.migrate()
     migrator.migrate()
     repository.preflight_schema()
     assert inspector.inspect().schema_table_count == 28
-    with psycopg.connect(postgres_dsn) as connection:
-        assert connection.execute(
-            "SELECT to_regclass('macro_loader.macro_features')"
-        ).fetchone() == (None,)
-        assert connection.execute(
-            "SELECT close FROM macro_loader.macro_raw_vix WHERE timestamp_m1 = %s", (timestamp,)
-        ).fetchone() == (1.0,)
-        for function in ("refresh_macro_features_explicit", "refresh_macro_feature_values"):
-            assert connection.execute(
-                "SELECT to_regprocedure(%s)", (f"macro_loader.{function}()",)
-            ).fetchone() == (None,)
-        assert connection.execute(
-            "SELECT count(*) FROM macro_loader_sync.schema_migrations WHERE version = 39"
-        ).fetchone() == (1,)
+    assert service.sync().unchanged == 1
     assert repository.read_state(POSTGRES_DATASET_ID) == previous_state
     assert repository.read_digests(POSTGRES_DATASET_ID) == previous_digests
-    assert _sync_service(repository, timestamp).sync().unchanged == 1
+    with psycopg.connect(postgres_dsn) as connection:
+        assert connection.execute(
+            "SELECT version, applied_at_utc FROM macro_loader_sync.schema_migrations"
+        ).fetchall() == [(39, applied_at[0])]
+        for table, rows in raw_rows.items():
+            assert (
+                connection.execute(
+                    f'SELECT * FROM macro_loader."{table}" ORDER BY timestamp_m1'
+                ).fetchall()
+                == rows
+            )
 
 
 @pytest.mark.integration
@@ -866,24 +864,30 @@ def test_real_postgres_runtime_and_sync_roles_are_least_privilege(
 
 @pytest.mark.integration
 @pytest.mark.parametrize(
-    "retired_ddl",
+    "unexpected_ddl",
     [
-        "CREATE MATERIALIZED VIEW macro_loader.macro_features AS SELECT 1 AS value",
-        "CREATE FUNCTION macro_loader.refresh_macro_features_explicit(integer) RETURNS integer "
+        "CREATE VIEW macro_loader.unexpected_view AS SELECT 1 AS value",
+        "CREATE MATERIALIZED VIEW macro_loader_sync.unexpected_view AS SELECT 1 AS value",
+        "CREATE FUNCTION macro_loader.unexpected_function(integer) RETURNS integer "
         "LANGUAGE sql AS 'SELECT $1'",
-        "CREATE FUNCTION macro_loader.refresh_macro_feature_values() RETURNS void "
-        "LANGUAGE sql AS 'SELECT'",
+        "CREATE FUNCTION macro_loader_sync.unexpected_function() RETURNS integer "
+        "LANGUAGE sql AS 'SELECT 1'",
     ],
+    ids=("view", "materialized-view", "consumer-function", "sync-function"),
 )
-def test_real_postgres_rejects_retired_objects_even_with_version_39(
+def test_real_postgres_rejects_unexpected_views_and_functions(
     repository: PostgresGoldSyncRepository,
     migrator: PostgresGoldSchemaMigrator,
     postgres_dsn: str,
-    retired_ddl: str,
+    unexpected_ddl: str,
 ) -> None:
     migrator.migrate()
     with psycopg.connect(postgres_dsn) as connection:
-        connection.execute(retired_ddl)
+        connection.execute(
+            provision_sql(
+                "macro_loader_test", "runtime-secret", "runtime-secret", "macro_loader_test"
+            )
+        )
     host, port, database = _postgres_target(postgres_dsn)
     inspector = PostgresLiveDatabaseConformanceInspector(
         PostgresSyncConfig(host, port, "macro_reader", database, "runtime-secret"),
@@ -891,19 +895,21 @@ def test_real_postgres_rejects_retired_objects_even_with_version_39(
             _runtime_dsn(postgres_dsn, "macro_reader", "runtime-secret")
         ),
     )
+    assert inspector.inspect().schema_table_count == 28
+    with psycopg.connect(postgres_dsn) as connection:
+        connection.execute(unexpected_ddl)
     with pytest.raises(postgres_module.PostgresGoldRepositoryError, match="schema preflight"):
         repository.preflight_schema()
     with pytest.raises(postgres_module.PostgresGoldRepositoryError, match="locked transaction"):
         repository.run_locked(lambda transaction: None)
     with pytest.raises(postgres_module.PostgresGoldRepositoryError, match="live conformance"):
         inspector.inspect()
-    # The current-version migrator validates its result rather than silently accepting drift.
     with pytest.raises(postgres_module.PostgresGoldRepositoryError, match="schema migration"):
         migrator.migrate()
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("versions", [(), (39, 40)])
+@pytest.mark.parametrize("versions", [(), (2, 39), (39, 40)])
 def test_real_postgres_rejects_missing_or_future_ledger_version(
     repository: PostgresGoldSyncRepository,
     migrator: PostgresGoldSchemaMigrator,

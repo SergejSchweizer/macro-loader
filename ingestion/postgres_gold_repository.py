@@ -453,11 +453,11 @@ _SCHEMA_SPECIFICATION = (
     ),
 )
 _CURRENT_CUTOVER_SQL = f"""SELECT
-    (SELECT max(version) = %s FROM {_MIGRATION_LEDGER}),
+    (SELECT count(*) = 1 AND max(version) = %s FROM {_MIGRATION_LEDGER}),
     EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-            WHERE n.nspname = %s AND c.relname = %s),
+            WHERE n.nspname IN (%s, %s) AND c.relkind IN ('v', 'm')),
     EXISTS (SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
-            WHERE n.nspname = %s AND p.proname IN (%s, %s))"""
+            WHERE n.nspname IN (%s, %s))"""
 
 
 def _assert_current_cutover(cursor: CursorPort) -> None:
@@ -466,14 +466,13 @@ def _assert_current_cutover(cursor: CursorPort) -> None:
         (
             _SCHEMA_VERSION,
             POSTGRES_CONSUMER_SCHEMA,
-            "macro_features",
+            POSTGRES_SYNC_SCHEMA,
             POSTGRES_CONSUMER_SCHEMA,
-            "refresh_macro_features_explicit",
-            "refresh_macro_feature_values",
+            POSTGRES_SYNC_SCHEMA,
         ),
     )
     if cursor.fetchone() != (True, False, False):
-        raise ValueError("PostgreSQL schema migration 39 cutover is incomplete")
+        raise ValueError("PostgreSQL schema must be version 39 with no views or functions")
 
 
 _OWNED_TABLES_SQL = """SELECT table_schema, table_name
@@ -1179,7 +1178,7 @@ class PostgresGoldSchemaMigrator:
         try:
             cursor = connection.cursor()
             try:
-                # Serialize installation and upgrades, including the fresh-install probe.
+                # Serialize installation and validation, including the fresh-install probe.
                 cursor.execute("SELECT pg_advisory_xact_lock(%s)", (_advisory_lock_key("schema"),))
                 cursor.execute("SELECT to_regclass(%s)", (_MIGRATION_LEDGER,))
                 ledger = cursor.fetchone()
@@ -1202,25 +1201,8 @@ class PostgresGoldSchemaMigrator:
                     versions = tuple(
                         _as_int(row[0], "migration version") for row in cursor.fetchall()
                     )
-                    if versions not in (tuple(range(1, 39)), tuple(range(1, 40)), (39,)):
-                        raise ValueError("PostgreSQL schema migration ledger is incompatible")
-                    # Validate the deployed raw schema before any destructive DDL.
-                    PostgresGoldSyncRepository._assert_schema_contract(cursor)
-                    if versions == tuple(range(1, 39)):
-                        cursor.execute(
-                            "DROP FUNCTION IF EXISTS macro_loader.refresh_macro_features_explicit()"
-                        )
-                        cursor.execute(
-                            "DROP FUNCTION IF EXISTS macro_loader.refresh_macro_feature_values()"
-                        )
-                        cursor.execute(
-                            "DROP MATERIALIZED VIEW IF EXISTS macro_loader.macro_features"
-                        )
-                        cursor.execute(
-                            f"INSERT INTO {_MIGRATION_LEDGER} (version, applied_at_utc) "
-                            "VALUES (%s, CURRENT_TIMESTAMP)",
-                            (_SCHEMA_VERSION,),
-                        )
+                    if versions != (_SCHEMA_VERSION,):
+                        raise ValueError("PostgreSQL schema version is not current")
                 PostgresGoldSyncRepository._assert_schema_contract(cursor)
                 _assert_current_cutover(cursor)
             finally:
