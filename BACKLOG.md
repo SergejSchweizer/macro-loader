@@ -12,11 +12,11 @@ Last reviewed: 2026-11-26
 ### PR-243: Change PostgreSQL port to 5432
 
 PR name: `postgres-port-5432`
-Status: In Progress
+Status: Open
 Updated: 2026-12-14
 Git branch: `pr-243/postgres-port-5432`
-PR: not opened
-Git status: active-dirty
+PR: [#243](https://github.com/SergejSchweizer/macro-loader/pull/243) (open)
+Git status: pushed-local-checks-passed
 Agent lane: PostgreSQL runtime and administration port migration
 Commit: `fix(pr-243): use postgres port 5432`
 Design patterns: Architectural baseline only.
