@@ -15,8 +15,8 @@ PR name: `retire-completed-schema-upgrade`
 Status: In Progress
 Updated: 2026-12-14
 Git branch: `pr-245/retire-completed-schema-upgrade`
-PR: not opened
-Git status: active-dirty
+PR: [#245](https://github.com/SergejSchweizer/macro-loader/pull/245)
+Git status: pushed-local-checks-passed
 Agent lane: current PostgreSQL schema contract and retired artifacts
 Commit: `refactor(pr-245): retire completed schema upgrade`
 Design patterns: Repository; fail-closed current-schema validation.
