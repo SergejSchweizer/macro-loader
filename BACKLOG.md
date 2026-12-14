@@ -9,14 +9,41 @@ Last reviewed: 2026-11-26
 
 ## GOALS.md Implementation Wave
 
+### PR-244: Retire PostgreSQL transformation view
+
+PR name: `remove-postgres-feature-view`
+Status: In Progress
+Updated: 2026-12-14
+Git branch: `pr-244/remove-postgres-feature-view`
+PR: not opened
+Git status: active-dirty
+Agent lane: PostgreSQL raw-only sync and conformance
+Commit: `refactor(pr-244): retire postgres transformation view`
+Design patterns: Repository; transactional schema migration; current-schema baseline.
+Depends on: PR-243 (merged to `origin/main`)
+
+Description:
+- Remove the transformation materialized view from active sync, provisioning, and verification.
+- Preserve raw-series tables and canonical Gold. Remove retired transformation and compatibility code and use a current-schema baseline with a one-way migration to remove the view.
+- Remove retired transformation modules, old Gold schema upgrade paths, legacy role conversion and obsolete manifest formats across the repository.
+- Align operator documentation and local verification with the raw-only PostgreSQL contract.
+
+Acceptance:
+- Normal PostgreSQL sync updates raw tables and state without refreshing a transformation view.
+- A versioned migration removes the view and refresh functions without deleting raw-series data.
+- Fresh and current production schemas, role provisioning, and conformance checks work without the view and without retired migration implementations.
+- Current Gold schema versions and provenance are mandatory; mismatched versions and old manifest formats fail closed.
+- Local quality-gate passes; do not execute production migration implicitly.
+
 ### PR-243: Change PostgreSQL port to 5432
 
 PR name: `postgres-port-5432`
-Status: Open
+Status: Merged
 Updated: 2026-12-14
 Git branch: `pr-243/postgres-port-5432`
-PR: [#243](https://github.com/SergejSchweizer/macro-loader/pull/243) (open)
-Git status: pushed-local-checks-passed
+PR: [#243](https://github.com/SergejSchweizer/macro-loader/pull/243) (merged)
+Merge commit: `4101ea8`
+Git status: merged
 Agent lane: PostgreSQL runtime and administration port migration
 Commit: `fix(pr-243): use postgres port 5432`
 Design patterns: Architectural baseline only.

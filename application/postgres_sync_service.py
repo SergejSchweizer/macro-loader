@@ -112,7 +112,7 @@ class GoldPostgresDeltaSync:
         desired_state: GoldSyncState,
     ) -> GoldSyncResult:
         prior_state = transaction.read_state(POSTGRES_DATASET_ID)
-        self._require_state_compatible(prior_state, desired_state)
+        self._require_state_compatible(prior_state)
         target_digests = transaction.read_digests(POSTGRES_DATASET_ID)
         consumer_digests = transaction.read_consumer_digests(POSTGRES_DATASET_ID)
         logger.debug(
@@ -134,9 +134,7 @@ class GoldPostgresDeltaSync:
             raise GoldSyncVerificationError(
                 "PostgreSQL Gold digest count does not match authoritative sync state"
             )
-        is_schema_upgrade = self._is_schema_upgrade(prior_state, desired_state)
-        if not is_schema_upgrade:
-            self._require_matching_digests(target_digests, consumer_digests, "consumer rows")
+        self._require_matching_digests(target_digests, consumer_digests, "consumer rows")
 
         frame = self.source.read_path(data_path)
         self._validate_frame_metadata(frame, record)
@@ -145,13 +143,11 @@ class GoldPostgresDeltaSync:
             frame.select(list(POSTGRES_RAW_COLUMNS)), target_digests, prior_state
         )
         logger.debug(
-            "postgres gold sync delta planned inserted=%d updated=%d deleted=%d "
-            "unchanged=%d schema_upgrade=%s",
+            "postgres gold sync delta planned inserted=%d updated=%d deleted=%d unchanged=%d",
             plan.inserted,
             plan.updated,
             plan.deleted,
             plan.unchanged_count,
-            is_schema_upgrade,
         )
         if prior_state is not None and self._same_data(prior_state, desired_state):
             self._require_matching_digests(plan.source_digests, target_digests, "digest index")
@@ -161,7 +157,6 @@ class GoldPostgresDeltaSync:
             and not plan.updates
             and not plan.deletes
             and not self._same_data(prior_state, desired_state)
-            and not is_schema_upgrade
         ):
             raise GoldSyncVerificationError(
                 "PostgreSQL Gold sync state does not match canonical source"
@@ -217,56 +212,12 @@ class GoldPostgresDeltaSync:
     @staticmethod
     def _require_state_compatible(
         prior: GoldSyncState | None,
-        desired: GoldSyncState,
     ) -> None:
         if prior is None:
             return
         if (
-            prior.schema_version == 1
-            and desired.schema_version == 2
-            and prior.feature_version == desired.feature_version
-        ):
-            return
-        if (
-            prior.schema_version == 2
-            and desired.schema_version == 3
-            and prior.feature_version == 1
-            and desired.feature_version == 2
-        ):
-            return
-        if (
-            prior.schema_version == 3
-            and desired.schema_version == 4
-            and prior.feature_version == 2
-            and desired.feature_version == 3
-        ):
-            return
-        if (
-            prior.schema_version == 4
-            and desired.schema_version == 5
-            and prior.feature_version == 3
-            and desired.feature_version == 4
-        ):
-            return
-        if (
-            prior.schema_version == 5
-            and desired.schema_version == 6
-            and prior.feature_version == 4
-            and desired.feature_version == 5
-        ):
-            return
-        if (
-            prior.schema_version == 6
-            and desired.schema_version == 7
-            and prior.feature_version == 5
-            and desired.feature_version == 6
-        ):
-            return
-        if GoldPostgresDeltaSync._is_schema_only_upgrade(prior, desired):
-            return
-        if (
-            prior.schema_version != desired.schema_version
-            or prior.feature_version != desired.feature_version
+            prior.schema_version != GOLD_SCHEMA_VERSION
+            or prior.feature_version != GOLD_FEATURE_VERSION
         ):
             raise GoldSyncCompatibilityError(
                 "PostgreSQL Gold semantic versions differ from current canonical Gold"
@@ -281,50 +232,6 @@ class GoldPostgresDeltaSync:
             and prior.row_count == desired.row_count
             and prior.min_timestamp == desired.min_timestamp
             and prior.max_timestamp == desired.max_timestamp
-        )
-
-    @staticmethod
-    def _is_schema_upgrade(prior: GoldSyncState | None, desired: GoldSyncState) -> bool:
-        return prior is not None and (
-            (
-                prior.schema_version == 2
-                and prior.feature_version == 1
-                and desired.schema_version == 3
-                and desired.feature_version == 2
-            )
-            or (
-                prior.schema_version == 3
-                and prior.feature_version == 2
-                and desired.schema_version == 4
-                and desired.feature_version == 3
-            )
-            or (
-                prior.schema_version == 4
-                and prior.feature_version == 3
-                and desired.schema_version == 5
-                and desired.feature_version == 4
-            )
-            or (
-                prior.schema_version == 5
-                and prior.feature_version == 4
-                and desired.schema_version == 6
-                and desired.feature_version == 5
-            )
-            or (
-                prior.schema_version == 6
-                and prior.feature_version == 5
-                and desired.schema_version == 7
-                and desired.feature_version == 6
-            )
-            or GoldPostgresDeltaSync._is_schema_only_upgrade(prior, desired)
-        )
-
-    @staticmethod
-    def _is_schema_only_upgrade(prior: GoldSyncState, desired: GoldSyncState) -> bool:
-        """Allow accumulated upgrades only across schema versions with unchanged features."""
-        return (
-            prior.feature_version == desired.feature_version == GOLD_FEATURE_VERSION
-            and 7 <= prior.schema_version < desired.schema_version <= GOLD_SCHEMA_VERSION
         )
 
     @staticmethod

@@ -18,23 +18,16 @@ from application.gold_frame import (
     GOLD_SCHEMA_VERSION,
     GOLD_SOURCE_SERIES,
 )
-from application.registry import OHLC_FIELDS, OHLC_SERIES
 
 POSTGRES_DATASET_ID = "macro_features_daily"
 POSTGRES_CONSUMER_SCHEMA = "macro_loader"
-POSTGRES_CONSUMER_TABLE = "macro_raw"
 POSTGRES_RAW_TABLE_PREFIX = "macro_raw_"
-POSTGRES_FEATURE_VALUES_TABLE = "macro_features"
 POSTGRES_SYNC_SCHEMA = "macro_loader_sync"
 POSTGRES_SYNC_STATE_TABLE = "gold_sync_state"
 POSTGRES_ROW_HASH_TABLE = "gold_row_hashes"
 POSTGRES_TIMESTAMP_COLUMN = "timestamp_m1"
 POSTGRES_TIMESTAMP_SQL_TYPE = "TIMESTAMPTZ(6)"
 POSTGRES_SESSION_TIMEZONE = "UTC"
-POSTGRES_LEVEL_COLUMNS = tuple(f"{series_id}_level" for series_id in GOLD_SOURCE_SERIES)
-POSTGRES_OHLC_COLUMNS = tuple(
-    f"{series_id}_{field}" for series_id in OHLC_SERIES for field in OHLC_FIELDS
-)
 POSTGRES_RAW_COLUMNS = GOLD_COLUMNS
 POSTGRES_RAW_TABLES = tuple(
     f"{POSTGRES_RAW_TABLE_PREFIX}{series_id}" for series_id in GOLD_SOURCE_SERIES

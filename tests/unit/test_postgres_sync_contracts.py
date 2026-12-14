@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import re
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
@@ -11,7 +10,6 @@ from application.gold_catalog import GoldBuildStatus, GoldCatalogRecord
 from application.gold_frame import GOLD_FEATURE_VERSION, GOLD_SCHEMA_VERSION
 from application.postgres_sync import (
     POSTGRES_CONSUMER_SCHEMA,
-    POSTGRES_CONSUMER_TABLE,
     POSTGRES_DATASET_ID,
     POSTGRES_RAW_COLUMNS,
     POSTGRES_RAW_TABLES,
@@ -61,10 +59,7 @@ def _record(
 
 def test_only_one_gold_dataset_and_exact_postgres_identities() -> None:
     assert POSTGRES_DATASET_ID == "macro_features_daily"
-    assert (POSTGRES_CONSUMER_SCHEMA, POSTGRES_CONSUMER_TABLE) == (
-        "macro_loader",
-        "macro_raw",
-    )
+    assert POSTGRES_CONSUMER_SCHEMA == "macro_loader"
     assert len(POSTGRES_RAW_TABLES) == 25
     assert "macro_raw_us_2y" in POSTGRES_RAW_TABLES
     assert POSTGRES_RAW_TABLES.count("macro_raw_us_2y") == 1
@@ -75,14 +70,6 @@ def test_only_one_gold_dataset_and_exact_postgres_identities() -> None:
     )
     assert "bronze" not in POSTGRES_DATASET_ID
     assert "silver" not in POSTGRES_DATASET_ID
-
-
-def test_ema_macd_postgres_parity_qa_does_not_use_retired_wide_raw_table() -> None:
-    integration_dir = Path(__file__).parents[1] / "integration"
-    for file_name in ("test_ema_feature_parity.py", "test_macd_feature_parity.py"):
-        source = (integration_dir / file_name).read_text(encoding="utf-8")
-        source = source.replace("to_regclass('macro_loader.macro_raw')", "")
-        assert re.search(r"macro_loader\.macro_raw(?![_a-zA-Z0-9])", source) is None
 
 
 def test_timestamp_contract_is_timestamptz_microseconds_utc() -> None:

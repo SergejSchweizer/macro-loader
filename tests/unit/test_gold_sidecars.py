@@ -2,21 +2,31 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
 
 import polars as pl
 import pytest
 
-from application.gold_frame import GOLD_COLUMNS, GOLD_SOURCE_SERIES, SilverInputSignature
+from application.gold_catalog import GoldBuildStatus, GoldCatalogRecord
+from application.gold_frame import (
+    GOLD_COLUMNS,
+    GOLD_FEATURE_VERSION,
+    GOLD_SCHEMA_VERSION,
+    GOLD_SOURCE_SERIES,
+    SilverInputSignature,
+)
 from application.gold_sidecars import (
+    CURRENT_MANIFEST_VERSION,
     GoldSidecarBuilder,
     expected_manifest_keys,
     feature_set_sha256,
-    gold_formula_parameters,
 )
-from application.macro_features import MacroFeaturePolicy
-from application.volatility_features import VolatilityFeaturePolicy
+from application.paths import LakePaths
+from ingestion.gold_build_store import GoldBuildStore
 from ingestion.gold_sidecar_store import _profile_png
+from ingestion.gold_sync_source import FilesystemGoldFrameSource
 
 START = datetime(2026, 8, 19, 2, tzinfo=UTC)
 GIT_SHA = "a" * 40
@@ -55,8 +65,9 @@ def test_manifest_certifies_ordered_silver_input_provenance() -> None:
         inputs=_inputs(),
     )
 
-    assert manifest.manifest_version == 2
+    assert manifest.manifest_version == CURRENT_MANIFEST_VERSION == 3
     assert manifest.provenance_certified
+    assert not replace(manifest, manifest_version=2).provenance_certified
     assert manifest.as_dict()["inputs"] == [
         {
             "max_observation_date": "2026-08-20",
@@ -92,6 +103,7 @@ def test_manifest_has_exact_deterministic_json_contract_without_publication_stat
         data_path="versions/build_id=20260819T020000Z/data.parquet",
         data_sha256="b" * 64,
         plot_path="versions/build_id=20260819T020000Z/feature_profile.png",
+        inputs=_inputs(),
     )
     payload = manifest.as_dict()
     assert sorted(payload) == list(expected_manifest_keys())
@@ -116,41 +128,114 @@ def test_manifest_has_exact_deterministic_json_contract_without_publication_stat
             data_path="versions/build_id=20260819T020000Z/data.parquet",
             data_sha256="b" * 64,
             plot_path="versions/build_id=20260819T020000Z/feature_profile.png",
+            inputs=_inputs(),
         ).to_json_bytes()
         == expected
     )
 
 
-def test_feature_set_hash_covers_order_dtype_versions_and_formula_parameters() -> None:
+def test_feature_set_hash_covers_raw_columns_order_dtype_and_versions() -> None:
     frame = _frame()
     base = feature_set_sha256(frame)
     assert len(base) == 64
     assert base == feature_set_sha256(frame)
     assert base != feature_set_sha256(frame, schema_version=7)
     assert base != feature_set_sha256(frame, feature_version=7)
-    changed_formula = gold_formula_parameters(
-        volatility_policy=VolatilityFeaturePolicy(delta_lags=(1, 5, 20)),
-        macro_policy=MacroFeaturePolicy(immediate_lag=1, short_lag=5, long_lag=20),
-    )
-    changed_formula["term_structure_features"] = ["different_expression"]
-    assert base != feature_set_sha256(frame, formula_parameters=changed_formula)
     reordered = frame.select(["timestamp_m1", *reversed(GOLD_COLUMNS[1:])])
     assert base != feature_set_sha256(reordered)
     changed_dtype = frame.with_columns(pl.col("vix_level").cast(pl.Float32))
     assert base != feature_set_sha256(changed_dtype)
 
 
-def test_formula_parameters_track_every_executed_policy_value() -> None:
-    parameters = gold_formula_parameters()
-    assert parameters["volatility_delta_lags"] == [1, 5, 20]
-    assert parameters["macro_delta_lags"] == {
-        "ciss": [1, 5, 20],
-        "euro_hy_oas": [1, 5, 20],
-        "us_2y": [1, 20],
-        "us_10y": [1, 20],
-        "estr": [1, 20],
-        "usd_broad": [1, 20],
+def test_feature_set_hash_uses_only_current_raw_metadata_and_rejects_old_format() -> None:
+    frame = _frame()
+    payload = {
+        "columns": [
+            {"dtype": str(frame.schema[column]), "name": column} for column in frame.columns
+        ],
+        "feature_version": 6,
+        "schema_version": 11,
     }
+
+    def digest(value: dict[str, object]) -> str:
+        encoded = json.dumps(value, ensure_ascii=True, separators=(",", ":"), sort_keys=True) + "\n"
+        return hashlib.sha256(encoded.encode()).hexdigest()
+
+    assert feature_set_sha256(frame, schema_version=11, feature_version=6) == digest(payload)
+    old_payload = {**payload, "formula_parameters": {"volatility_delta_lags": [1, 5, 20]}}
+    assert feature_set_sha256(frame, schema_version=11, feature_version=6) != digest(old_payload)
+
+
+def test_builder_rejects_missing_or_incomplete_provenance() -> None:
+    builder = GoldSidecarBuilder(git_commit_hash=GIT_SHA)
+    kwargs = {
+        "build_id": "20260819T020000Z",
+        "started_at_utc": START,
+        "completed_at_utc": START,
+        "data_path": "versions/build_id=20260819T020000Z/data.parquet",
+        "data_sha256": "b" * 64,
+        "plot_path": "versions/build_id=20260819T020000Z/feature_profile.png",
+    }
+    with pytest.raises(TypeError, match="inputs"):
+        builder.build(_frame(), **kwargs)
+    for inputs in ((), _inputs()[:-1]):
+        with pytest.raises(ValueError, match="series order"):
+            builder.build(_frame(), **kwargs, inputs=inputs)
+
+
+def test_sync_validation_rejects_old_formula_metadata_hash(tmp_path: Path) -> None:
+    build_id = "20260819T020000Z"
+    paths = LakePaths(tmp_path / "lake")
+    store = GoldBuildStore(paths)
+    frame = _frame()
+    artifact = store.create(frame, build_id=build_id)
+    data_path = f"versions/build_id={build_id}/data.parquet"
+    manifest_path = f"versions/build_id={build_id}/manifest.json"
+    plot_path = f"versions/build_id={build_id}/feature_profile.png"
+    manifest = GoldSidecarBuilder(git_commit_hash=GIT_SHA).build(
+        frame,
+        build_id=build_id,
+        started_at_utc=START,
+        completed_at_utc=START,
+        data_path=data_path,
+        data_sha256=artifact.data_sha256,
+        plot_path=plot_path,
+        inputs=_inputs(),
+    )
+    payload = manifest.as_dict()
+    old_hash_payload = {
+        "columns": [
+            {"dtype": str(frame.schema[column]), "name": column} for column in frame.columns
+        ],
+        "feature_version": GOLD_FEATURE_VERSION,
+        "schema_version": GOLD_SCHEMA_VERSION,
+        "formula_parameters": {"volatility_delta_lags": [1, 5, 20]},
+    }
+    old_json = json.dumps(
+        old_hash_payload, ensure_ascii=True, separators=(",", ":"), sort_keys=True
+    )
+    payload["feature_set_hash"] = hashlib.sha256((old_json + "\n").encode()).hexdigest()
+    paths.gold_build_manifest(build_id).write_text(json.dumps(payload), encoding="utf-8")
+    paths.gold_build_profile(build_id).write_bytes(b"png")
+    record = GoldCatalogRecord(
+        dataset_id="macro_features_daily",
+        build_id=build_id,
+        status=GoldBuildStatus.COMPLETE,
+        current=True,
+        started_at_utc=START,
+        completed_at_utc=START,
+        schema_version=GOLD_SCHEMA_VERSION,
+        feature_version=GOLD_FEATURE_VERSION,
+        min_timestamp=START,
+        max_timestamp=START + timedelta(days=1),
+        row_count=frame.height,
+        data_path=data_path,
+        build_manifest_path=manifest_path,
+        plot_path=plot_path,
+        pruned_at_utc=None,
+    )
+    with pytest.raises(ValueError, match="feature set hash differs"):
+        FilesystemGoldFrameSource(paths, store).validate_bundle(record)
 
 
 def test_git_identity_is_required_with_explicit_deterministic_test_fallback() -> None:
@@ -167,6 +252,7 @@ def test_git_identity_is_required_with_explicit_deterministic_test_fallback() ->
         data_path="versions/build_id=20260819T020000Z/data.parquet",
         data_sha256=hashlib.sha256(b"data").hexdigest(),
         plot_path="versions/build_id=20260819T020000Z/feature_profile.png",
+        inputs=_inputs(),
     )
     assert manifest.git_commit_hash == "0" * 40
 
@@ -187,6 +273,7 @@ def test_builder_rejects_wrong_frame_order_naive_time_and_reverse_completion() -
         "data_path": "versions/build_id=20260819T020000Z/data.parquet",
         "data_sha256": "b" * 64,
         "plot_path": "versions/build_id=20260819T020000Z/feature_profile.png",
+        "inputs": _inputs(),
     }
     with pytest.raises(ValueError, match="column order"):
         builder.build(frame.select(list(reversed(frame.columns))), **kwargs)

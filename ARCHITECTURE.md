@@ -6,15 +6,16 @@ This document is the durable engineering contract for `macro-loader`.
 
 ## Current operational status
 
-As-of deployment snapshot (2026-10-28): the repository included causal feature
+Historical production evidence before PR-244 (not evidence of migration 39 deployment):
+as-of deployment snapshot (2026-10-28): the repository included causal feature
 transformations and native OHLC values in PostgreSQL. Retired Fed-policy runtime and serving
 code does not establish production
 database or installed host-crontab state. Production migration 36 renamed the populated
 raw-derived long transformation materialized view to `macro_loader.macro_features` and
 retired the superseded views on 2026-10-27; migration 37 rebuilt it with corrected per-series
-EMA/MACD recurrence on 2026-10-28. All 25 `macro_raw_<feature>` tables are
-populated; the old wide `macro_raw` and orphaned Fed serving table are absent. The long
-view has 12,189,132 rows across 1,720 features. The sync checkpoint is schema 11 / feature
+EMA/MACD recurrence on 2026-10-28. All 25 `macro_raw_<feature>` tables were
+populated; the old wide `macro_raw` and orphaned Fed serving table were absent. The long
+view then had 12,189,132 rows across 1,720 features. The sync checkpoint was schema 11 / feature
 6 with 16,805 consumer and digest rows. The daily cron contract is 09:00 `Europe/Vienna`
 with a 60-calendar-day bounded source overlap. A separate Sunday Gold-copy job was
 introduced and verified on 2026-10-27; PR-242 retires that job. The daily-only host crontab
@@ -22,7 +23,7 @@ was restored on 2026-11-26. The 2026-10-28 guarded cron acceptance passed both w
 zero-change replay, and independent per-feature population verification. This verifies schema, types, and
 source-derived row counts; it is not a substitute for numeric SQL-versus-independent-formula
 parity tests.
-PR-227 adds migration 38, keeping historical migrations immutable while rebuilding the long
+PR-227 added migration 38, rebuilding the long
 view with explicit-NULL EMA/MACD reset behavior and guarded log-ratio evaluation. Production
 migration 38 was deployed on 2026-10-28. The deployed view contained 12,189,132 rows across
 1,720 feature names with zero NaN/infinite values. Read-only verification passed its
@@ -30,94 +31,41 @@ consumer, digest, feature-value, role, schema, session, source, state, summary, 
 checks; raw-derived comparisons across 26 groups found no missing actual rows or numeric
 mismatches at the documented tolerances. This population comparison is not an independent
 mathematical oracle; the separate disposable PostgreSQL formula/causality suite passed 46
-tests. No daily cron was started for that deployment.
+tests. No daily cron was started for that deployment. Migration 33 historically repaired
+retired Fed ledger/object drift by archiving orphaned `fed_policy_features_daily` rows in
+`macro_loader_retired` before removing the stale active table.
 The later read-only `postgres-verify` run on 2026-10-30 passed all ten checks and reported
 12,192,436 feature rows, 16,807 consumer/digest rows, 28 schema tables, and two temporal
 probes. It also confirmed macro-loader role/schema conformance after `macro_writer` became
-the database, schema, and serving-object owner; this later current-state check is not an
+the database, schema, and serving-object owner; this later historical check is not an
 independent formula oracle and does not replace the migration-38 numerical evidence above.
 This document contains no Fed-specific operator commands or scheduling instructions.
 Historical Fed acceptance evidence is retained, and the independent FRED provider remains
 active for its ordinary registered macro series.
 
-The PostgreSQL transformation layout publishes
-`macro_loader.macro_features` as the sole sparse long-form materialized view over the full
-transformation catalog. It exposes `timestamp_m1`, projected
-`available_at_utc`, `feature_name`, and `value DOUBLE PRECISION`; a unique index on
-`(timestamp_m1, feature_name)` prevents duplicate observation/feature pairs, and a
-feature-first index supports time-series lookup. Boolean Donchian outputs map to `1.0`
-(true) and `0.0` (false). NULL/warm-up values are omitted, and raw OHLC passthroughs are not
-copied as transformations. The catalog-generated query calculates every transformation
-directly from the 25 `macro_raw_<feature>` tables; neither public feature view is a source.
-Refresh is a complete recomputation, not a delta update, and is invoked after Gold sync has
-updated raw tables. Manual raw-table writes require an explicit refresh and do not fire a
-trigger. Runtime consumer and sync roles have SELECT-only access; the owner-controlled sync
-path performs refreshes. Production availability is established only after migration and
-independent conformance QA.
+PR-244 defines a raw-only PostgreSQL serving contract. Migration 39 removes
+`macro_loader.macro_features` and its refresh functions while preserving all 25
+`macro_raw_<feature>` tables, sync state, and canonical Gold. It applies to an existing
+installation only when the separately authorized admin migration is run; no production
+deployment is implied by this contract. Normal sync updates raw tables and state without
+refreshing a transformation view. Provisioning and conformance operate without that view
+or derived PostgreSQL transformations. New installations use the current schema baseline;
+earlier migration implementations are no longer retained in runtime code.
 
 The executable Gold contract is currently schema version **11** and feature version
-**6** (`application.gold_frame`). PostgreSQL schema migration 31 creates one
-`macro_loader.macro_raw_<feature>` table for each of the 25 registered source series,
-backfills them from the previous wide `macro_loader.macro_raw`, then drops that wide
-relation. It is a one-time migration source only: runtime sync and the materialized view
-do not read, write, or recreate it. The current `macro_loader.macro_features`
-materialized view is sparse long-form output, directly derived from all 25 raw feature
-tables. Migration 32's former wide public view, extended public view, and private support
-materialized views are historical migration artifacts; migration 36 drops them after
-renaming the populated long view. The published relation has exactly four columns:
-`timestamp_m1`, `available_at_utc`, `feature_name`, and `value DOUBLE PRECISION`, with
-unique `(timestamp_m1, feature_name)` and a feature-first index. It preserves sparse dates
-and omits NULL/warm-up values. The catalog fingerprint and independent conformance
-verifier enforce this contract and reject retired view objects. The explicit refresh
-function refreshes only this raw-derived materialized view after raw tables are updated.
-Loader-controlled PostgreSQL sessions and that SECURITY DEFINER refresh routine disable
-JIT because recursive CTE row estimates can otherwise cause compilation to dominate view
-execution. During schema upgrades, migration versions 24–30 defer repeated view rebuilds;
-the prior committed view remains available until the atomic feature-table cutover publishes
-the replacement. Admin-only migration statements have a bounded 15-minute timeout for
-full-history cutovers. Ordinary runtime sync retains a 5-minute statement timeout, with a
-bounded 15-minute local override only for its dependency-ordered full-history feature-view
-refresh. Connection, lock, and idle-transaction timeout bounds remain active.
-Migration 33 also repairs historical ledger/object drift for retired Fed storage: it
-replays the idempotent archive-and-drop prefix after feature-table publication, preserving
-any orphaned `fed_policy_features_daily` rows in `macro_loader_retired` before removing
-the stale active table and enforcing the owned-table contract.
-PostgreSQL Gold synchronization may coalesce consecutive Gold schema versions 7 through
-11 only while feature version 6 remains unchanged. It treats the jump as a schema upgrade
-and reconciles canonical rows and digests in one transaction; feature-version changes,
-backwards transitions, and versions outside that range remain fail-closed.
+**6** (`application.gold_frame`). Migration 31 created one raw table for each registered
+source series, backfilled it from the former wide `macro_loader.macro_raw`, and dropped
+that wide relation. Runtime sync does not recreate it. PostgreSQL Gold synchronization
+requires the current Gold schema and feature versions and reconciles canonical rows and
+digests in one transaction; mismatched versions fail closed.
 
 Gold keeps `timestamp_m1`, all registered `<series>_level` fields in registry order,
 then registry-derived native OHLC fields in series-major order with `open`, `high`,
 `low`, `close` per series. The OHLC series are `vix`, `vix9d`, `vix3m`, `vix6m`,
-`vix1y`, and `move`, yielding 24 nullable Float64 fields (`vix_open` through
-`move_close`). Each OHLC feature table stores its four nullable `DOUBLE PRECISION`
-values; each scalar feature table stores nullable `indexvalue DOUBLE PRECISION`.
-Every table orders columns as `timestamp_m1 TIMESTAMPTZ(6)` primary key, generated
-non-null `available_at_utc TIMESTAMPTZ(6)`, then native values. `macro_features` exposes
-each catalogued transformation as a row with its catalog name in `feature_name`; raw
-values remain in their per-series tables and are not copied into the transformation view.
-For each of the six OHLC series, the transformation catalog includes six nullable
-decimal-fraction values: `(high-low)/close` and
-`(close-open)/open` for the current valid bar plus trailing-five-valid-metric means, and
-`(open[t]-close[previous valid source observation])/close[previous valid source
-observation]` plus its trailing-five-valid-gap mean. Five-observation outputs require a
-complete window; missing/non-finite operands and nonpositive denominators yield NULL.
-Overnight gaps pair each finite current open with the most recent preceding finite close in
-that series' observation history (the current bar's close is not an operand), so sparse
-calendar dates do not break the sequence. These derived values live in the long-form
-`macro_features` relation, not in raw tables or canonical Gold.
-The same six series expose six nullable numeric stochastic outputs (`stoch_k_5`,
-`stoch_d_5_3`, `stoch_k_14`, `stoch_d_14_3`, `stoch_kd_spread_5`, `stoch_k_slope_3`)
-and two nullable BOOLEAN Donchian outputs (`donchian_breakout_up`,
-`donchian_breakout_down`) in `macro_features` only. `%K` is
-`100*(close-min(low,n))/(max(high,n)-min(low,n))` over the current and preceding `n-1`
-complete finite OHLC source bars (`n` is 5 or 14); incomplete or zero-range windows yield
-NULL. `%D` requires three consecutive valid `%K` values. Spread is `%K5-%D5`; slope is
-`(%K5[t]-%K5[t-3])/3`. Donchian compares the current high/low strictly with the respective
-maximum/minimum over the prior 20 valid source bars, excluding the current bar; both flags
-remain NULL until 20 prior valid bars exist. These observation windows do not fill sparse
-calendar dates and expose no intermediate columns.
+`vix1y`, and `move`, yielding 24 nullable Float64 fields. Each OHLC raw table stores its
+four nullable `DOUBLE PRECISION` values; each scalar table stores nullable
+`indexvalue DOUBLE PRECISION`. Every table orders columns as `timestamp_m1 TIMESTAMPTZ(6)` primary
+key, generated non-null `available_at_utc TIMESTAMPTZ(6)`, then native values.
 
 ## System Purpose
 
@@ -256,7 +204,7 @@ migrations. It is composed with protected `MARKET_MACRO_POSTGRES_ADMIN_*` creden
 which are distinct from runtime `PG*` credentials. Normal cron export provides runtime
 configuration only and never exports administrator credentials.
 The role-provisioning command writes start/completion/failure lifecycle records to the shared
-debug handler, with schema/table/view counts on success and exception classes on failure.
+debug handler, with schema/table counts on success and exception classes on failure.
 It never logs credentials, endpoint identity, generated SQL, subprocess output, or exception
 text; role DDL remains an explicit admin operation.
 
@@ -264,12 +212,10 @@ text; role DDL remains an explicit admin operation.
 service compares the certified current Gold bundle with independently read consumer rows, digest
 index, state, and summary. A dedicated ingestion adapter separately validates exact owned schema,
 role ownership and grants, UTC session settings, timeout/application identity, and rollback-only
-microsecond timestamp probes. Schema checks complete in a short read-only transaction before
-independent raw-derived feature-group scans begin. Each bounded worker owns and closes its own
-read-only transaction; catalog, role, session, and temporal probes use a fresh short transaction
-after the scans, so a long comparison cannot leave an idle transaction open past the server's
-timeout. It returns a deterministic, sanitized `PASS|FAIL` report and cannot publish, synchronize,
-migrate, or create durable probe state.
+microsecond timestamp probes. Schema, role, session, and temporal checks use read-only
+inspection; conformance does not scan or compare the retired PostgreSQL transformation
+view. It returns a deterministic, sanitized `PASS|FAIL` report and cannot publish,
+synchronize, migrate, or create durable probe state.
 
 `postgres-reconstruct --execute` is a separate, explicitly authorized production command. Its
 application use case is fail-closed: maintenance marker, runner lock, PostgreSQL maintenance
@@ -586,7 +532,10 @@ It is first column, unique, strictly increasing, and UTC midnight for the repres
 
 Gold contains no `observation_date`.
 
-## Gold Feature Math
+## Historical PostgreSQL transformation math
+
+The following formulas describe the retired PostgreSQL view. Current Gold and PostgreSQL
+serving contain raw source values only.
 
 For a single series:
 
@@ -611,15 +560,9 @@ The fixed causal pairs are `(h, W) = (1, 60), (5, 60), (20, 120)`. Undefined val
 
 Cross-series ratios/spreads require same `timestamp_m1` values.
 
-The feature catalog uses an explicit domain policy: positive-level XETRA families
-(log levels, returns, volatility, SMA ratios, RSI, ROC, and drawdown) are emitted only
-for `PRICE_FEATURE_SERIES`. Signed/non-price levels such as `estr` remain raw inputs and
-may receive source-unit delta/momentum features, but never silently enter a logarithmic
-or price-domain formula.
-
-The historical wide PostgreSQL `macro_features` view contract version 12 established
-these observation
-windows for every `PRICE_FEATURE_SERIES`: log returns `1/2/3/4/5/8/10/20`, geometric
+The following formulas describe the retired PostgreSQL view, not the current raw-only
+serving contract. The historical wide `macro_features` view contract version 12 established
+these observation windows for every `PRICE_FEATURE_SERIES`: log returns `1/2/3/4/5/8/10/20`, geometric
 returns `4/5/8/10/16/20`, mean log returns `5/10/20`, sample log-return volatility
 `5/8/10/20/32/40/96`, SMA ratios `5/15`, `5/20`, `10/20`, and `10/40`, Wilder RSI
 `3/5/7/14`, ROC `1/2/3/4/5/8/10/20`, and rolling drawdown `20/32/60/96`. Rolling
@@ -635,11 +578,9 @@ market-breadth, or dispersion features.
 The version-12 transformation catalog adds the following nullable `DOUBLE PRECISION`,
 series-prefixed feature values to each `PRICE_FEATURE_SERIES`: positive-level
 price series only; signed/non-price `estr` is excluded. Lag counts refer to non-NULL
-source-level observation rows, not elapsed calendar days. This describes the repository's
-view contract and does not assert that any production database has been migrated or
-populated. In the current layout, each derived value is a row in `macro_features` with the
-listed name in `feature_name`, not a wide column; values are absent from raw feature tables
-and canonical Gold.
+source-level observation rows, not elapsed calendar days. In the later long-form view, each
+derived value was a row in `macro_features` with the listed name in `feature_name`, not a
+wide column; those values were absent from raw feature tables and canonical Gold.
 
 For RSI-derived columns, Wilder RSI for period `n` uses gains
 `max(level(t)-level(t-1), 0)` and losses `max(level(t-1)-level(t), 0)` on positive adjacent
@@ -725,9 +666,7 @@ separate FRED provider and its registered macro series remain active.
 
 PR-167 defines `available_at_utc` as PostgreSQL-serving metadata, not as a new
 canonical Gold column. The current contract is that every `macro_loader.macro_raw_<feature>`
-table contains a generated, non-null `available_at_utc` and that the
-`macro_loader.macro_features` materialized view exposes that same value for each
-`timestamp_m1` row. It is `00:00:00 UTC` on the first Monday-Friday date strictly
+table contains a generated, non-null `available_at_utc`. It is `00:00:00 UTC` on the first Monday-Friday date strictly
 after the UTC observation date represented by `timestamp_m1`: Monday through
 Thursday map to the following date, while Friday, Saturday, and Sunday map to
 Monday. This generic weekday-only rule does not exclude public holidays because
@@ -801,7 +740,13 @@ git_commit_hash
 plot_path
 ```
 
-`feature_set_hash` is deterministic from schema/feature versions plus ordered names/dtypes/formula parameters. Build JSON/PNG are creation-only siblings of Parquet.
+Manifest version **3** identifies the raw-only `feature_set_hash`, deterministic from the
+schema/feature versions and ordered column names and types. Version 2 used a different hash
+contract including retired formula metadata and is rejected by PostgreSQL sync and verification;
+there is no legacy hash validator. The Gold semantic versions remain 11/6. Build JSON/PNG are
+creation-only siblings of Parquet. Publication can replace a physically complete version-2
+current bundle with a newly built version-3 bundle without modifying the old bundle. Root-view
+reconciliation still requires the old current bundle's files and valid PNG before promotion.
 
 ## Gold Catalog Repository
 
@@ -959,8 +904,8 @@ The daily pipeline, Silver canonicalizer, Gold publisher, and Gold retention ser
 command/stage lifecycle, canonical series IDs, row/build counts, and state transitions.
 The PostgreSQL Gold sync service records source-build/schema identity, preflight and locked
 transaction stages, and insert/update/delete/no-op counts.
-The PostgreSQL Repository Adapter records schema-check, advisory-lock, delta, materialized-
-view refresh, commit, and rollback stages using only safe counts and exception classes.
+The PostgreSQL Repository Adapter records schema-check, advisory-lock, delta, commit,
+and rollback stages using only safe counts and exception classes.
 Gold Parquet, catalog, sidecar, bundle, root-view, retention-sweeper, and mirror adapters
 record their persistence lifecycle and row/artifact counts. Adapter logs may include a
 canonical build ID and exception class, but never artifact digests, raw feature values,
@@ -982,9 +927,6 @@ exception classes on failure; source values, observation dates, provenance hashe
 messages remain outside debug records.
 The bounded Polars execution policy records map item counts, configured/effective worker
 counts, and exception classes, while retaining the shared semaphore and result-order contract.
-The macro transformation catalog records validation start/completion counts and error classes
-when catalog metadata is requested; formulas, values, fingerprints, and exception messages
-remain outside debug records.
 The inventory CLI serializer records only text/JSON format, record count, and exception class;
 the rendered inventory payload and error text remain in their existing user-facing channels.
 The PostgreSQL delta planner records source/target and mutation counts; canonical hashes,
@@ -1102,16 +1044,6 @@ Required classes include:
 
 `macro-loader` intentionally uses daily source semantics, monthly Bronze/Silver partitions, strict delta-only normal execution, optional explicit source reconciliation, and a catalog-driven immutable Gold publication model.
 
-Feature numerics are single-sourced in the versioned PostgreSQL `macro_features`
-materialized view. In the transformation semantics below, a named output is the value of
-`feature_name` in one long-form row, not a wide SQL column. Python retains only
-source-series policy metadata and canonical feature naming. The authorized full-history
-and Daily-wrapper acceptance runners
-execute the documented commands in order and emit sanitized reports under
-`artifacts/acceptance/`; neither runner is part of the normal cron path.
-
-The view's raw-source projections are named `*_log_level` and contain the
-natural logarithm of the corresponding positive raw feature level. Missing or
-non-positive values are exposed as `NULL`; original levels remain in their
-feature-specific raw tables. A delta sync explicitly refreshes the materialized view
-after applying its row mutations.
+The authorized full-history and Daily-wrapper acceptance runners execute the documented
+commands in order and emit sanitized reports under `artifacts/acceptance/`; neither runner
+is part of the normal cron path.

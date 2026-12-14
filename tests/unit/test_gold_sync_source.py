@@ -78,9 +78,25 @@ def _bundle(tmp_path: Path) -> tuple[FilesystemGoldFrameSource, GoldCatalogRecor
 
 
 def test_selected_bundle_verification_accepts_exact_certified_artifacts(tmp_path: Path) -> None:
-    source, record, _ = _bundle(tmp_path)
+    source, record, manifest_path = _bundle(tmp_path)
 
+    assert json.loads(manifest_path.read_bytes())["manifest_version"] == 3
     source.validate_bundle(record)
+
+
+@pytest.mark.parametrize("replace_hash", [False, True])
+def test_selected_current_version_two_is_rejected_before_hash_validation(
+    tmp_path: Path, replace_hash: bool
+) -> None:
+    source, record, manifest_path = _bundle(tmp_path)
+    payload = json.loads(manifest_path.read_bytes())
+    payload["manifest_version"] = 2
+    if replace_hash:
+        payload["feature_set_hash"] = "0" * 64
+    manifest_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="unsupported Gold build manifest version; publish"):
+        source.validate_bundle(record)
 
 
 def test_gold_sync_source_logs_safe_bundle_and_frame_lifecycle(

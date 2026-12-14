@@ -60,7 +60,7 @@ oracle. The separate disposable PostgreSQL independent formula/causality suite p
 and `make quality-gate` passed on PR-227. No daily cron was started for the deployment.
 GitHub Actions remain disabled and must not be used.
 
-Current delivery status (2026-11-26): PRs #192–#241 are merged to `origin/main`; PR-227's
+Historical delivery snapshot (2026-11-26): PRs #192–#241 were merged to `origin/main`; PR-227's
 migration 38 is deployed. On 2026-10-30 the read-only `postgres-verify` passed all ten checks
 and reported 12,192,436 feature rows, 16,807 consumer/digest rows, 28 schema tables, and two
 temporal probes. This conformance result is separate from the 2026-10-28 migration-38
@@ -73,6 +73,12 @@ scope. The installed crontab now has only the daily 09:00 Europe/Vienna loader j
 2026-11-26. The daily pipeline was not manually started during that schedule change.
 GitHub Actions must remain disabled and unused; run quality checks locally only. Do not start
 cron or execute guarded production operations without their required authorization.
+
+PR-244 replaces the retired PostgreSQL transformation view with the current raw-only schema
+baseline and a one-time migration 39. The migration is not automatically deployed by a code
+merge. Existing Gold bundles created under the earlier feature-set hash contract must be
+replaced by a newly published bundle before sync. No historical schema-upgrade implementations
+or old-role conversion paths are retained in the current code.
 
 ## Source of truth
 

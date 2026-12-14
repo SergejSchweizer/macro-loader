@@ -5,10 +5,9 @@ import subprocess
 
 import pytest
 
-from application.postgres_sync import POSTGRES_FEATURE_VALUES_TABLE, POSTGRES_RAW_TABLES
+from application.postgres_sync import POSTGRES_RAW_TABLES
 from scripts.provision_postgres_role import (
     POSTGRES_HOST,
-    POSTGRES_MATERIALIZED_VIEWS,
     POSTGRES_OWNER_ROLE,
     POSTGRES_PORT,
     POSTGRES_ROLE,
@@ -71,7 +70,6 @@ def test_sql_is_least_privilege_and_schema_scoped() -> None:
     assert raw_tables == POSTGRES_RAW_TABLES
     assert len(raw_tables) == 25
     assert "macro_raw" not in raw_tables
-    assert ("macro_loader", POSTGRES_FEATURE_VALUES_TABLE) in POSTGRES_MATERIALIZED_VIEWS
     assert all(table != "fed_policy_features_daily" for _, table in POSTGRES_TABLES)
     assert all(schema != "macro_loader_retired" for schema, _ in POSTGRES_TABLES)
     assert 'CREATE SCHEMA IF NOT EXISTS "macro_loader" AUTHORIZATION "macro_writer"' in sql
@@ -80,8 +78,8 @@ def test_sql_is_least_privilege_and_schema_scoped() -> None:
     assert 'GRANT CREATE ON SCHEMA "macro_loader" TO "macro_writer"' in sql
     assert 'GRANT USAGE ON SCHEMA "macro_loader" TO "macro_reader"' in sql
     assert "to_regclass('macro_loader.macro_features_extended') IS NOT NULL" not in sql
-    assert 'ALTER MATERIALIZED VIEW "macro_loader"."macro_features"' in sql
-    assert 'GRANT SELECT ON TABLE "macro_loader"."macro_features"' in sql
+    assert 'ALTER MATERIALIZED VIEW "macro_loader"."macro_features"' not in sql
+    assert 'GRANT SELECT ON TABLE "macro_loader"."macro_features"' not in sql
     assert "GRANT USAGE, CREATE" not in sql
     for schema, table in POSTGRES_TABLES:
         expected_grant = (
@@ -102,10 +100,8 @@ def test_sql_is_least_privilege_and_schema_scoped() -> None:
         )
     assert 'GRANT SELECT ON TABLE "macro_loader_sync"."schema_migrations" TO "macro_reader"' in sql
     assert "GRANT ALL" not in sql
-    assert "REASSIGN OWNED BY" in sql and "macro-loader-owner" in sql
-    assert "DROP ROLE" in sql and "macro-loader-owner" in sql
-    assert "legacy macro owner has objects outside macro-loader schemas" in sql
-    assert "legacy macro owner has unexpected role memberships" in sql
+    assert "REASSIGN OWNED BY" not in sql
+    assert "DROP ROLE" not in sql
     assert "public" not in {schema.lower() for schema in POSTGRES_SCHEMAS}
 
 
@@ -115,8 +111,8 @@ def test_sql_is_idempotent_and_fails_on_incompatible_existing_state() -> None:
     assert "CREATE SCHEMA IF NOT EXISTS" in sql
     assert "existing macro_reader role has incompatible privileges" in sql
     assert "existing macro_writer role has incompatible privileges" in sql
-    assert "legacy reader and target reader roles both exist" in sql
-    assert "legacy writer and target writer roles both exist" in sql
+    assert "unexpected roles in the macro-loader namespace" in sql
+    assert "rolname LIKE 'macro-loader%'" in sql
     assert 'ALTER SCHEMA "macro_loader" OWNER TO "macro_writer"' in sql
     assert f'ALTER DEFAULT PRIVILEGES FOR ROLE "{POSTGRES_OWNER_ROLE}"' in sql
     assert "to_regclass('macro_loader_sync.schema_migrations') IS NOT NULL" in sql
@@ -184,7 +180,7 @@ def test_run_logs_safe_provisioning_counts_without_credentials(
     run(config)
 
     assert "PostgreSQL role provisioning started" in caplog.text
-    assert "schema_count=2 table_count=28 materialized_view_count=1" in caplog.text
+    assert "schema_count=2 table_count=28" in caplog.text
     assert "admin-secret" not in caplog.text
     assert "reader-secret" not in caplog.text
     assert "writer-secret" not in caplog.text

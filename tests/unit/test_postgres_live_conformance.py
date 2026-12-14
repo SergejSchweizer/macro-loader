@@ -5,20 +5,15 @@ from collections.abc import Callable
 
 import pytest
 
-from application.macro_feature_catalog import (
-    FEATURE_VALUE_CATALOG_FINGERPRINT,
-    FEATURE_VALUE_SCHEMA_VERSION,
-)
+import ingestion.postgres_conformance_verifier as verifier_module
 from application.postgres_conformance import PostgresDatabaseConformanceEvidence
 from application.postgres_sync import POSTGRES_CONSUMER_SCHEMA, POSTGRES_SYNC_SCHEMA
 from ingestion.postgres_conformance_verifier import (
     _DATABASE_OWNER_SQL,
-    _FEATURE_VALUE_CATALOG_DRIFT_SQL,
     PostgresLiveDatabaseConformanceInspector,
 )
 from ingestion.postgres_gold_repository import (
-    _FEATURE_VALUE_POPULATION_QUERIES,
-    _POSTGRES_OWNER_ROLE,
+    _CURRENT_CUTOVER_SQL,
     _SCHEMA_SPECIFICATION,
     POSTGRES_HOST,
     POSTGRES_PORT,
@@ -42,7 +37,9 @@ class FakeCursor:
 
     def execute(self, query: str, params: tuple[object, ...] | None = None) -> FakeCursor:
         self.queries.append(query)
-        if "FROM information_schema.tables" in query:
+        if query == _CURRENT_CUTOVER_SQL:
+            self._one = (True, False, False)
+        elif "FROM information_schema.tables" in query:
             self._many = sorted((table.schema, table.name) for table in _SCHEMA_SPECIFICATION)
         elif "FROM information_schema.columns" in query and "table_name = %s" not in query:
             self._many = [
@@ -70,7 +67,8 @@ class FakeCursor:
             self._many = [
                 (table.schema, table.name, "p", table.primary_key)
                 for table in sorted(
-                    _SCHEMA_SPECIFICATION, key=lambda item: (item.schema, item.name)
+                    _SCHEMA_SPECIFICATION,
+                    key=lambda item: (item.schema, item.name),
                 )
             ]
         elif "current_database() = 'macro_loader'" in query:
@@ -87,69 +85,14 @@ class FakeCursor:
                 (schema, POSTGRES_OWNER_ROLE)
                 for schema in sorted((POSTGRES_CONSUMER_SCHEMA, POSTGRES_SYNC_SCHEMA))
             ]
-        elif "obj_description(classes.oid" in query and params == (
-            POSTGRES_CONSUMER_SCHEMA,
-            "macro_features",
-        ):
-            self._one = (
-                "m",
-                _POSTGRES_OWNER_ROLE,
-                f"macro feature view version={FEATURE_VALUE_SCHEMA_VERSION}; "
-                f"fingerprint={FEATURE_VALUE_CATALOG_FINGERPRINT}",
-            )
-        elif (
-            "FROM pg_attribute AS attributes" in query
-            and isinstance(params, tuple)
-            and str(params[0]).endswith(".macro_features")
-        ):
-            self._many = [
-                (1, "timestamp_m1", "timestamp(6) with time zone"),
-                (2, "available_at_utc", "timestamp(6) with time zone"),
-                (3, "feature_name", "text"),
-                (4, "value", "double precision"),
-            ]
         elif "SELECT relname FROM pg_class AS relations" in query:
             self._many = []
-        elif "SELECT pg_get_viewdef(classes.oid, true)" in query:
-            from ingestion.postgres_gold_repository import _FEATURE_VALUES_DDL
-
-            self._one = (_FEATURE_VALUES_DDL,)
-        elif "FROM pg_indexes" in query:
-            unique = "timestamp_feature" in query
-            index_name = (
-                "macro_features_timestamp_feature_uidx"
-                if unique
-                else "macro_features_feature_timestamp_idx"
-            )
-            index_columns = (
-                "(timestamp_m1, feature_name)" if unique else "(feature_name, timestamp_m1)"
-            )
-            unique_sql = "UNIQUE " if unique else ""
-            self._one = (
-                f"CREATE {unique_sql}INDEX {index_name} "
-                f"ON macro_loader.macro_features USING btree {index_columns}",
-            )
-        elif query == _FEATURE_VALUE_CATALOG_DRIFT_SQL:
-            self._one = (0,)
-        elif query.startswith("WITH selected_names AS MATERIALIZED"):
-            assert params is not None and isinstance(params[0], list)
-            feature_count = len(params[0])
-            self._one = (
-                feature_count,
-                feature_count,
-                feature_count,
-                feature_count,
-                0,
-                0,
-                0,
-                0,
-                None,
-            )
         elif "FROM pg_class AS classes" in query:
             self._many = [
                 (table.schema, table.name, POSTGRES_OWNER_ROLE)
                 for table in sorted(
-                    _SCHEMA_SPECIFICATION, key=lambda item: (item.schema, item.name)
+                    _SCHEMA_SPECIFICATION,
+                    key=lambda item: (item.schema, item.name),
                 )
             ]
         elif "has_schema_privilege" in query:
@@ -161,9 +104,6 @@ class FakeCursor:
             )
         elif "has_table_privilege" in query:
             assert params is not None
-            if "macro_features" in str(params) and "'SELECT')" not in query:
-                self._one = (False,)
-                return self
             if "'SELECT')" in query and "'INSERT')" not in query:
                 self._one = (params[0] != "public",)
                 return self
@@ -226,46 +166,12 @@ def _fake_connection_factory(
 
     def create_connection(_: PostgresSyncConfig) -> FakeConnection:
         if connections:
-            assert connections[0].closed, "schema transaction must close before population scans"
+            assert connections[0].closed, "schema transaction must close before metadata checks"
         connection = FakeConnection(FakeCursor(timezone=timezone))
         connections.append(connection)
         return connection
 
     return create_connection, connections
-
-
-def test_population_verification_partitions_the_complete_catalog_into_source_groups() -> None:
-    assert len(_FEATURE_VALUE_POPULATION_QUERIES) == 26
-    covered_names = tuple(
-        name for _, names, _ in _FEATURE_VALUE_POPULATION_QUERIES for name in names
-    )
-    assert len(covered_names) == 1720
-    assert len(set(covered_names)) == len(covered_names)
-    for group_name, _, query in _FEATURE_VALUE_POPULATION_QUERIES:
-        assert "source_values AS MATERIALIZED" in query
-        assert "feature_count_differences" in query
-        assert "jsonb_typeof(value) = 'boolean'" in query
-        assert "jsonb_typeof(value) = 'number'" in query
-        assert "invalid_source AS" in query
-        if group_name == "cross_series":
-            assert "WITH RECURSIVE" not in query
-            assert all(
-                f'"macro_loader"."macro_raw_{series}"' in query for series in _RAW_TABLE_SERIES
-            )
-        else:
-            assert f'"macro_loader"."macro_raw_{group_name}"' in query
-            assert not any(
-                f'"macro_loader"."macro_raw_{series}"' in query
-                for series in _RAW_TABLE_SERIES
-                if series != group_name
-            )
-
-
-_RAW_TABLE_SERIES = tuple(
-    group_name
-    for group_name, _, _ in _FEATURE_VALUE_POPULATION_QUERIES
-    if group_name != "cross_series"
-)
 
 
 def test_live_inspector_independently_checks_schema_roles_session_and_temporal_probes(
@@ -279,23 +185,22 @@ def test_live_inspector_independently_checks_schema_roles_session_and_temporal_p
     with caplog.at_level(logging.DEBUG, logger="ingestion.postgres_conformance_verifier"):
         evidence = inspector.inspect()
 
-    assert evidence == PostgresDatabaseConformanceEvidence(28, 3, 2, 1720)
+    assert evidence == PostgresDatabaseConformanceEvidence(28, 3, 2)
     assert "postgres live conformance inspection started" in caplog.text
-    assert (
-        "schema_table_count=28 feature_value_row_count=1720 temporal_probe_count=2" in caplog.text
-    )
+    assert "schema_table_count=28 temporal_probe_count=2" in caplog.text
     assert "secret" not in caplog.text
     assert connections[0].rollbacks == 1
     assert all(connection.closed for connection in connections)
     final_cursor = connections[-1].cursor()
     assert final_cursor.queries.count("SELECT %s::TIMESTAMPTZ(6)") == 2
-    worker_queries = [
-        query
-        for connection in connections[1:]
+    assert all(
+        "SET TRANSACTION READ ONLY" in connection.cursor().queries for connection in connections
+    )
+    assert not any(
+        "refresh" in query.lower()
+        for connection in connections
         for query in connection.cursor().queries
-        if query.startswith("WITH selected_names AS MATERIALIZED")
-    ]
-    assert len(worker_queries) == len(_FEATURE_VALUE_POPULATION_QUERIES)
+    )
 
 
 def test_live_inspector_fails_closed_and_rolls_back_when_session_timezone_drifts(
@@ -317,21 +222,6 @@ def test_live_inspector_fails_closed_and_rolls_back_when_session_timezone_drifts
     assert "error_type=ValueError" in caplog.text
     assert "session timezone differs" not in caplog.text
     assert "secret" not in caplog.text
-
-
-def test_live_inspector_rejects_feature_names_outside_the_catalog() -> None:
-    class DriftCursor(FakeCursor):
-        def execute(self, query: str, params: tuple[object, ...] | None = None) -> DriftCursor:
-            result = super().execute(query, params)
-            if query == _FEATURE_VALUE_CATALOG_DRIFT_SQL:
-                self._one = (1,)
-            return result
-
-    cursor = DriftCursor()
-    inspector = PostgresLiveDatabaseConformanceInspector(_config())
-
-    with pytest.raises(ValueError, match="unknown feature names"):
-        inspector._assert_feature_value_catalog(cursor)
 
 
 def test_live_inspector_rejects_duplicate_primary_key_metadata() -> None:
@@ -368,13 +258,30 @@ def test_live_inspector_requires_macro_writer_database_ownership() -> None:
         inspector._assert_roles(WrongDatabaseOwnerCursor())
 
 
-def test_live_inspector_closes_every_connection_when_a_population_group_fails() -> None:
-    class FailingWorkerCursor(FakeCursor):
+def test_live_inspector_rejects_unexpected_loader_namespace_roles() -> None:
+    class UnexpectedRoleCursor(FakeCursor):
         def execute(
             self, query: str, params: tuple[object, ...] | None = None
-        ) -> FailingWorkerCursor:
-            if query.startswith("WITH selected_names AS MATERIALIZED"):
-                raise RuntimeError("private worker failure")
+        ) -> UnexpectedRoleCursor:
+            result = super().execute(query, params)
+            if "FROM pg_roles" in query:
+                self._many.append(
+                    ("macro-loader-unexpected", True, False, False, False, False, False)
+                )
+            return result
+
+    inspector = PostgresLiveDatabaseConformanceInspector(_config())
+    with pytest.raises(ValueError, match="roles differ"):
+        inspector._assert_roles(UnexpectedRoleCursor())
+
+
+def test_live_inspector_closes_every_connection_when_role_check_fails() -> None:
+    class FailingRoleCursor(FakeCursor):
+        def execute(
+            self, query: str, params: tuple[object, ...] | None = None
+        ) -> FailingRoleCursor:
+            if query == _DATABASE_OWNER_SQL:
+                raise RuntimeError("private role failure")
             return super().execute(query, params)
 
     connections: list[FakeConnection] = []
@@ -382,7 +289,7 @@ def test_live_inspector_closes_every_connection_when_a_population_group_fails() 
     def factory(_: PostgresSyncConfig) -> FakeConnection:
         if connections:
             assert connections[0].closed
-        connection = FakeConnection(FailingWorkerCursor())
+        connection = FakeConnection(FailingRoleCursor())
         connections.append(connection)
         return connection
 
@@ -391,6 +298,44 @@ def test_live_inspector_closes_every_connection_when_a_population_group_fails() 
     with pytest.raises(PostgresGoldRepositoryError, match="live conformance inspection failed"):
         inspector.inspect()
 
-    assert len(connections) > 1
+    assert len(connections) == 2
     assert all(connection.closed for connection in connections)
     assert all(connection.rollbacks == 1 for connection in connections)
+
+
+@pytest.mark.parametrize(
+    "cutover",
+    [(False, False, False), (None, False, False), (True, True, False), (True, False, True), None],
+)
+def test_independent_inspector_rejects_incomplete_cutover(
+    cutover: tuple[object, ...] | None,
+) -> None:
+    class CutoverCursor(FakeCursor):
+        def execute(self, query: str, params: tuple[object, ...] | None = None) -> CutoverCursor:
+            super().execute(query, params)
+            if query == _CURRENT_CUTOVER_SQL:
+                self._one = cutover
+            return self
+
+    connection = FakeConnection(CutoverCursor())
+    inspector = PostgresLiveDatabaseConformanceInspector(
+        _config(), connection_factory=lambda _: connection
+    )
+    with pytest.raises(PostgresGoldRepositoryError, match="live conformance inspection failed"):
+        inspector.inspect()
+    assert connection.closed
+    assert connection.rollbacks == 1
+
+
+def test_inspector_calls_shared_cutover_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[object] = []
+
+    def guard(cursor: object) -> None:
+        calls.append(cursor)
+        raise ValueError("cutover rejected")
+
+    monkeypatch.setattr(verifier_module, "_assert_current_cutover", guard)
+    cursor = FakeCursor()
+    with pytest.raises(ValueError, match="cutover rejected"):
+        PostgresLiveDatabaseConformanceInspector._assert_schema(cursor)
+    assert calls == [cursor]
