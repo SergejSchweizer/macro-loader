@@ -16,7 +16,7 @@ from application.postgres_sync import POSTGRES_FEATURE_VALUES_TABLE, POSTGRES_RA
 logger = logging.getLogger(__name__)
 
 POSTGRES_HOST = "10.10.1.3"
-POSTGRES_PORT = 54321
+POSTGRES_PORT = 5432
 POSTGRES_ROLE = "macro_reader"
 POSTGRES_SYNC_ROLE = "macro_writer"
 LEGACY_POSTGRES_ROLE = "macro-loader"

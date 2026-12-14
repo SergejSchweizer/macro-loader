@@ -16,7 +16,7 @@ from api.logging_config import configure_debug_logging
 logger = logging.getLogger(__name__)
 
 POSTGRES_HOST = "10.10.1.3"
-POSTGRES_PORT = "54321"
+POSTGRES_PORT = "5432"
 POSTGRES_USER = "macro_reader"
 POSTGRES_SYNC_USER = "macro_writer"
 LOG_BASENAME = "macro-loader.log"

@@ -384,18 +384,18 @@ def test_config_requires_exact_endpoint_role_and_hides_password() -> None:
     config = PostgresSyncConfig.from_mapping(
         {
             "PGHOST": "10.10.1.3",
-            "PGPORT": "54321",
+            "PGPORT": "5432",
             "PGUSER": "macro_reader",
             "PGDATABASE": "macro_loader",
             "PGPASSWORD": "repo-secret",
         }
     )
-    assert (config.host, config.port, config.user) == ("10.10.1.3", 54321, "macro_reader")
+    assert (config.host, config.port, config.user) == ("10.10.1.3", 5432, "macro_reader")
     assert "repo-secret" not in repr(config)
     with pytest.raises(ValueError, match="host"):
-        PostgresSyncConfig("localhost", 54321, POSTGRES_USER, "macro_loader", "x")
+        PostgresSyncConfig("localhost", 5432, POSTGRES_USER, "macro_loader", "x")
     with pytest.raises(ValueError, match="port"):
-        PostgresSyncConfig(POSTGRES_HOST, 5432, POSTGRES_USER, "macro_loader", "x")
+        PostgresSyncConfig(POSTGRES_HOST, 54321, POSTGRES_USER, "macro_loader", "x")
     with pytest.raises(ValueError, match="user"):
         PostgresSyncConfig(POSTGRES_HOST, POSTGRES_PORT, "postgres", "macro_loader", "x")
     with pytest.raises(ValueError, match="database"):
@@ -430,7 +430,7 @@ def test_admin_config_uses_distinct_namespace_role_and_redacted_password() -> No
     config = PostgresAdminConfig.from_mapping(
         {
             "MARKET_MACRO_POSTGRES_ADMIN_HOST": "10.10.1.3",
-            "MARKET_MACRO_POSTGRES_ADMIN_PORT": "54321",
+            "MARKET_MACRO_POSTGRES_ADMIN_PORT": "5432",
             "MARKET_MACRO_POSTGRES_ADMIN_USER": "macro-loader-admin",
             "MARKET_MACRO_POSTGRES_ADMIN_DATABASE": "macro_loader",
             "MARKET_MACRO_POSTGRES_ADMIN_PASSWORD": "admin-secret",
@@ -441,7 +441,7 @@ def test_admin_config_uses_distinct_namespace_role_and_redacted_password() -> No
     with pytest.raises(ValueError, match="host"):
         PostgresAdminConfig("localhost", POSTGRES_PORT, "macro-loader-admin", "macro_loader", "x")
     with pytest.raises(ValueError, match="port"):
-        PostgresAdminConfig(POSTGRES_HOST, 5432, "macro-loader-admin", "macro_loader", "x")
+        PostgresAdminConfig(POSTGRES_HOST, 54321, "macro-loader-admin", "macro_loader", "x")
     with pytest.raises(ValueError, match="user"):
         PostgresAdminConfig(POSTGRES_HOST, POSTGRES_PORT, "", "macro_loader", "x")
     with pytest.raises(ValueError, match="database"):
@@ -454,7 +454,7 @@ def test_admin_config_uses_distinct_namespace_role_and_redacted_password() -> No
         PostgresAdminConfig.from_mapping(
             {
                 "MARKET_MACRO_POSTGRES_ADMIN_HOST": "10.10.1.3",
-                "MARKET_MACRO_POSTGRES_ADMIN_PORT": "54321",
+                "MARKET_MACRO_POSTGRES_ADMIN_PORT": "5432",
                 "MARKET_MACRO_POSTGRES_ADMIN_USER": "macro-loader-admin",
                 "MARKET_MACRO_POSTGRES_ADMIN_DATABASE": "macro_loader",
                 "MARKET_MACRO_POSTGRES_ADMIN_PASSWORD": "shared-secret",
@@ -549,7 +549,7 @@ def test_admin_schema_migrations_are_gold_only_timestamptz_and_idempotent() -> N
 
 
 def test_admin_migration_timeout_is_bounded_and_longer_than_runtime_sync() -> None:
-    admin = module.PostgresAdminConfig("10.10.1.3", 54321, "postgres", "macro_loader", "secret")
+    admin = module.PostgresAdminConfig("10.10.1.3", 5432, "postgres", "macro_loader", "secret")
     runtime = module.PostgresTimeoutPolicy()
 
     assert admin.timeout_policy.statement_timeout_ms == 900_000

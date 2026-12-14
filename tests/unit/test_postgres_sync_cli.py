@@ -29,7 +29,7 @@ def _frame() -> pl.DataFrame:
 
 def _postgres_env(monkeypatch: pytest.MonkeyPatch, *, password: str = "repo-secret") -> None:
     monkeypatch.setenv("PGHOST", "10.10.1.3")
-    monkeypatch.setenv("PGPORT", "54321")
+    monkeypatch.setenv("PGPORT", "5432")
     monkeypatch.setenv("PGUSER", "macro_reader")
     monkeypatch.setenv("PGDATABASE", "macro_loader")
     monkeypatch.setenv("PGPASSWORD", password)
@@ -37,7 +37,7 @@ def _postgres_env(monkeypatch: pytest.MonkeyPatch, *, password: str = "repo-secr
 
 def _postgres_admin_env(monkeypatch: pytest.MonkeyPatch, *, password: str = "admin-secret") -> None:
     monkeypatch.setenv("MARKET_MACRO_POSTGRES_ADMIN_HOST", "10.10.1.3")
-    monkeypatch.setenv("MARKET_MACRO_POSTGRES_ADMIN_PORT", "54321")
+    monkeypatch.setenv("MARKET_MACRO_POSTGRES_ADMIN_PORT", "5432")
     monkeypatch.setenv("MARKET_MACRO_POSTGRES_ADMIN_USER", "macro-loader-admin")
     monkeypatch.setenv("MARKET_MACRO_POSTGRES_ADMIN_DATABASE", "macro_loader")
     monkeypatch.setenv("MARKET_MACRO_POSTGRES_ADMIN_PASSWORD", password)
@@ -79,7 +79,7 @@ def test_postgres_runtime_composition_uses_exact_protected_endpoint_without_conn
     config = captured[0]
     assert isinstance(config, cli.PostgresSyncConfig)
     assert config.host == "10.10.1.3"
-    assert config.port == 54321
+    assert config.port == 5432
     assert config.user == "macro_reader"
     assert config.database == "macro_loader"
     assert config.password == "repo-secret"
@@ -229,7 +229,7 @@ def test_postgres_failure_is_nonzero_and_redacts_password_and_credential_text(
 ) -> None:
     _postgres_env(monkeypatch)
     stderr = io.StringIO()
-    credential_text = "postgresql://macro-loader:repo-secret@10.10.1.3:54321/macro_loader"
+    credential_text = "postgresql://macro-loader:repo-secret@10.10.1.3:5432/macro_loader"
 
     def broken_runtime(**kwargs: object) -> cli.PostgresSyncRuntime:
         raise RuntimeError(f"database failed: {credential_text}")
